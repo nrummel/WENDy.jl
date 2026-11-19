@@ -74,3 +74,25 @@ function _get∇²ₚψ(f!::Function, D::Int, J::Int)
     isempty(entries) && return ((out, x, p, t, a, Ω) -> nothing), idx
     _build([e[3] for e in entries], x, p, t, a, Ω)[end], idx
 end
+"""
+Build ∇²ₓf!(out, x, p, t) for the state hessian of the rhs, out[d,d′,d″] = ∂_{x_d″}∂_{x_d′} f_d (D × D × D). Only the
+bias components need it (wendyBias.jl: the mean shift μ₂ and the first-order change s₁ of S with the data).
+"""
+function _get∇²ₓf(f!::Function, D::Int, J::Int)
+    @variables p[1:J] x[1:D] t
+    dx = Vector(undef, D)
+    f!(dx, x, p, t)
+    ∇ₓf = jacobian(dx, x)
+    _build(jacobian(∇ₓf, x), x, p, t)[end]
+end
+"""
+Build ∇²ₚf!(out, x, p, t) for the parameter hessian of the rhs, out[d,j,i] = ∂_{p_i}∂_{p_j} f_d (D × J × J). Only the
+bias components need it in this form (wendyBias.jl: g_ji = ∂ᵢ∂ⱼr); the likelihood takes it through ∇²ₚψ.
+"""
+function _get∇²ₚf(f!::Function, D::Int, J::Int)
+    @variables p[1:J] x[1:D] t
+    dx = Vector(undef, D)
+    f!(dx, x, p, t)
+    ∇ₚf = jacobian(dx, p)
+    _build(jacobian(∇ₚf, p), x, p, t)[end]
+end

@@ -335,3 +335,6 @@ const CASES = [
         @test norm(quiet(() -> solve(prob3, [0.5, 0.5], c.params)).p̂ - c.pstar)/norm(c.pstar) < 0.05
     end
 end
+
+## second-order bias components (src/wendyBias.jl) against the roots of the three estimating equations
+include("biasComponents.jl")

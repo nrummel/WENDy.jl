@@ -29,7 +29,9 @@ module WENDy
     include("wendyProblems.jl")
     include("wendyOutputError.jl")
     include("wendyOptim.jl")
+    include("wendyBias.jl")
 
     export WENDyProblem, OutputErrorProblem, WENDyParameters, FixedTestFunctions, WENDySolution, solve, Normal, LogNormal
+    export biasDerivatives, biasComponents
     export ℓ, ∇ℓ, ∇ℓ!, ∇²ℓ, ∇²ℓ!, m, ∇m, ∇m!, ∇²m, ∇²m!, weakResidual, weakResidual!, weakJacobian, weakJacobian!, weakCovariance, Ĉ, C_cons, C_∇²ℓ, oeResidual!, oeJacobian!
 end # module WENDy
