@@ -53,4 +53,33 @@ include("biasSetup.jl")
             @test norm(p̂₀ - pref + Eδ₂ - pred) < tol * norm(pred)
         end
     end
+    @testset "exact mean shift β_h = p̂_f - p̂_h and integration error β_q" begin
+        # u' = -pu: h = f (the drift is linear in u), so β_h = 0 exactly
+        bpd = biasProblem(biasDecay!, decayU, [0.5], 1.0, collect(0:0.1:10), 0.01)
+        U = bpd.X★ + 0.01*randn(MersenneTwister(2), size(bpd.X★))
+        msd = meanShiftBias(bpd.bd, bpd.bd, bpd.tt, U, bpd.Φ, bpd.Φ̇, bpd.σ, bpd.p★)
+        @test all(e -> getfield(msd, e).converged && abs(only(getfield(msd, e).β_h)) < 1e-12, (:m, :MLE, :IRLS))
+        # logistic: h = p₁u - p₂(u² - σ²). An antithetic pair cancels the odd terms; its mean agrees with the
+        # second-order β_h up to O(σ²) relative
+        σ = bp.σ[1]
+        bdh = biasDerivatives((du, u, p, t) -> (du[1] = p[1]*u[1] - p[2]*(u[1]^2 - σ^2); nothing), 1, 2)
+        Z = σ*randn(MersenneTwister(3), size(bp.X★))
+        ms₊, ms₋ = (meanShiftBias(bp.bd, bdh, bp.tt, bp.X★ + s*Z, bp.Φ, bp.Φ̇, bp.σ, bp.p★) for s in (1, -1))
+        for e in (:m, :MLE, :IRLS)
+            a, b = getfield(ms₊, e), getfield(ms₋, e)
+            @test a.converged && b.converged
+            @test (a.β_h + b.β_h)/2 ≈ getfield(bc, e).β_h rtol=2e-3
+        end
+        # β_q at the noise-free data: for m and IRLS the root without e_q is p*, and the linearization is close
+        q = quadratureBias(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, bp.p★)
+        @test q.e_q ≈ bp.r★
+        for e in (:m, :IRLS)
+            @test getfield(q, e).p̂₀ ≈ bp.p★ atol=1e-10
+            @test getfield(q, e).β_q ≈ rootAt(bp, zero(bp.X★), e; exact=false)[1] - bp.p★ rtol=1e-8
+        end
+        @test q.β_q_lin ≈ q.m.β_q rtol=1e-2
+        # from noisy data with the h fit (the way an experiment uses it): close to the deterministic value
+        qh = quadratureBias(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, bp.p★; X=bp.X★ + Z, bdfit=bdh)
+        @test all(e -> isapprox(getfield(qh, e).β_q, getfield(q, e).β_q; rtol=1e-2), (:m, :MLE, :IRLS))
+    end
 end

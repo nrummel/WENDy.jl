@@ -239,3 +239,63 @@ function _biasRoot(score::Function, p₀::AbstractVector{<:Real}; tol::Real=1e-1
     end
     p, false
 end
+
+## ── Exact mean-shift bias and integration-error bias ────────────────────────────────────────────────────────────────
+## β_h and the deterministic offset of the residual do not shrink with M; every other component carries a factor Δt.
+## Both are computed here without the second-order expansion, from data and the true σ:
+## - β_h (Lemma H of "Mean-Shift Bias with an Exact Heat Correction"): β_h := E[p̂_f - p̂_h], with p̂_h the same
+##   estimator built with the heat-corrected drift h = exp(-½∇ₓᵀΣ∇ₓ)f (E h(U) = f(u*), so E r_h(p;U) = r_f(p;U*)).
+##   One data set gives p̂_f(U) - p̂_h(U), an unbiased draw of β_h whose spread across noise draws is much smaller
+##   than sd(p̂) (both roots move together). The second-order β_h of biasComponents is the fallback when h is not
+##   available in closed form.
+## - β_q ("Integration Error in the Weak Residual"): the quadrature residual e_q = r_f(p*;X*) is a deterministic
+##   offset of E r (for f and for h alike: E r_h(p*;U) = e_q). β_q := p̂(X) - p̂(X; r - e_q), the root with the offset
+##   minus the root without it, at the same data X.
+
+"""
+    meanShiftBias(bd, bdh, tt, U, Φ, Φ̇, σ, p₀; XS=U)
+
+The mean-shift bias from one data set U: for each estimator (m, MLE, IRLS), the roots p̂_f (built with `bd`, the drift
+f) and p̂_h (built with `bdh`, the heat-corrected drift h for the true σ: `biasDerivatives(h!, D, J)`) at the same
+data and test functions, and β_h = p̂_f - p̂_h. Its mean over noise draws is β_h of Lemma H exactly (to all orders in
+σ); a single draw is an unbiased estimate. p₀ starts the root of f; p̂_f starts the root of h. S is built from the
+drift of each fit (as refitting with h does), at XS. Returns `(; m, MLE, IRLS)`, each `(; β_h, p̂_f, p̂_h, converged)`.
+"""
+function meanShiftBias(bd::BiasDerivatives, bdh::BiasDerivatives, tt::AbstractVector, U::AbstractMatrix,
+    Φ::AbstractMatrix, Φ̇::AbstractMatrix, σ::AbstractVector, p₀::AbstractVector; XS::AbstractMatrix=U)
+    one(e) = begin
+        p̂_f, ok_f = _biasRoot(p -> getfield(_biasScores(bd, tt, U, Φ, Φ̇, σ, p; XS), e), p₀)
+        p̂_h, ok_h = _biasRoot(p -> getfield(_biasScores(bdh, tt, U, Φ, Φ̇, σ, p; XS), e), p̂_f)
+        (; β_h=p̂_f - p̂_h, p̂_f, p̂_h, converged=ok_f && ok_h)
+    end
+    (; m=one(:m), MLE=one(:MLE), IRLS=one(:IRLS))
+end
+
+"""
+    quadratureBias(bd, tt, X★, Φ, Φ̇, σ, p★; X=X★, bdfit=bd, p₀=p★)
+
+The bias from the integration (quadrature) error of the weak form. e_q = r_f(p★;X★) is computed with `bd` (the drift
+f) at the noise-free data X★. For each estimator, with the fit built from `bdfit` (f, or the heat-corrected h) at data
+X: β_q = p̂(X) - p̂(X; r - e_q), exact in e_q. At X = X★ with bdfit = f this is deterministic (and for m and IRLS
+p̂(X★; r - e_q) = p★); pass a noisy X (with bdfit = h, the only consistent choice for h) to get it from data.
+Also returns the linearization -H⁻¹GᵀS⁻¹e_q at (p★, X★) (the same for every estimator), e_q, and its Mahalanobis
+size ‖e_q‖_{S⁻¹}, to compare with √(KD), the size of the noise part of r.
+Returns `(; m, MLE, IRLS, β_q_lin, e_q, size, N)`, each estimator `(; β_q, p̂, p̂₀, converged)`.
+"""
+function quadratureBias(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix,
+    Φ̇::AbstractMatrix, σ::AbstractVector, p★::AbstractVector; X::AbstractMatrix=X★, bdfit::BiasDerivatives=bd,
+    p₀::AbstractVector=p★)
+    Mp1 = size(Φ, 2)
+    w = _denseWeak(bd, tt, X★, Φ, Φ̇, p★)
+    e_q = w.r
+    S = (w.L .* _Σε(σ, Mp1)') * w.L'
+    Sf = cholesky(Symmetric(S))
+    S⁻¹G = Sf \ w.G
+    β_q_lin = -((w.G' * S⁻¹G) \ (S⁻¹G' * e_q))
+    one(e) = begin
+        p̂, ok = _biasRoot(p -> getfield(_biasScores(bdfit, tt, X, Φ, Φ̇, σ, p), e), p₀)
+        p̂₀, ok₀ = _biasRoot(p -> getfield(_biasScores(bdfit, tt, X, Φ, Φ̇, σ, p; r₀=e_q), e), p̂)
+        (; β_q=p̂ - p̂₀, p̂, p̂₀, converged=ok && ok₀)
+    end
+    (; m=one(:m), MLE=one(:MLE), IRLS=one(:IRLS), β_q_lin, e_q, size=sqrt(dot(e_q, Sf \ e_q)), N=length(e_q))
+end
