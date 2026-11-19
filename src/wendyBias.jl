@@ -299,3 +299,133 @@ function quadratureBias(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractM
     end
     (; m=one(:m), MLE=one(:MLE), IRLS=one(:IRLS), β_q_lin, e_q, size=sqrt(dot(e_q, Sf \ e_q)), N=length(e_q))
 end
+
+## ── β_h^exact: the deterministic mean-shift bias from the mean estimating equation ───────────────────────────────────
+## The estimating equation with every data-dependent quantity replaced by its exact Gaussian mean over the noise at
+## the truth X*: r̄ = E r(p;U), Ḡ = E ∂ₚr, S̄ = E S(p;U), ∂ⱼS̄ = E ∂ⱼS (no σ² expansion). Each is a sum over time
+## points of a function of one uₘ, so its mean is a sum of per-time Gaussian expectations, here by tensor Gauss–Hermite
+## quadrature (n nodes per noisy state; exact for polynomials of degree ≤ 2n - 1 in each state, and exponentially
+## accurate for exp and trig drifts). Its root p̄ minus the noise-free root p̂(X*) of the same estimator is
+##     β_h^exact = p̄ - p̂(X*),
+## which captures the nonlinear response of the root to the mean shift μ and the shift of the mean S. Against
+## β_h = E[p̂_f - p̂_h] the error is only from the noise fluctuations around these means interacting with μ: O(σ⁴Δt),
+## so it vanishes with M (the linear -H⁻¹GᵀS⁻¹μ₂ and β_h(X*) = p̂_f(X*) - p̂_h(X*) are off by O(σ⁴) at every M).
+## No heat-corrected h is needed: the h fit's mean equation has r̄_h = r_f(p;X*), and its root differs from p̂_f(X*) by
+## O(σ⁴Δt) (MLE) or O(σ²e_q) (the integration error).
+
+"""Gauss–Hermite nodes and weights for N(0, 1) (Golub–Welsch), n points."""
+function _gaussHermite(n::Int)
+    n == 1 && return [0.0], [1.0]
+    E = eigen(SymTridiagonal(zeros(n), sqrt.(1.0:n-1)))
+    E.values, E.vectors[1,:] .^ 2
+end
+"""Tensor Gauss–Hermite nodes (D-vectors) and weights for N(0, diag(σ²)); states with σ_d = 0 get the single node 0."""
+function _gaussNodes(σ::AbstractVector{<:Real}, n::Int)
+    rules = [iszero(s) ? ([0.0], [1.0]) : _gaussHermite(n) for s in σ]
+    idx = CartesianIndices(Tuple(length(r[1]) for r in rules))
+    nodes = [[σ[d] * rules[d][1][i[d]] for d in eachindex(σ)] for i in vec(idx)]
+    weights = [prod(rules[d][2][i[d]] for d in eachindex(σ)) for i in vec(idx)]
+    nodes, weights
+end
+
+"""
+The mean weak form at the truth: r̄ (KD), Ḡ (KD × J), S̄ (KD × KD) and P̄ (KD × KD × J, P̄ⱼ = E[∂ⱼL Σ_ε Lᵀ], so
+∂ⱼS̄ = P̄ⱼ + P̄ⱼᵀ), each the exact mean over ε ~ N(0, diag(σ²)) independent in time, by n-point Gauss–Hermite
+quadrature per noisy state. n = 1 gives the values at X★ (no noise). Generic in p (ForwardDiff).
+"""
+function _meanWeak(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix, Φ̇::AbstractMatrix,
+    σ::AbstractVector, p::AbstractVector; n::Int=10)
+    (; D, J) = bd
+    K, Mp1 = size(Φ)
+    T = promote_type(eltype(p), Float64)
+    σ² = σ .^ 2
+    EF, EFp = zeros(T, D, Mp1), zeros(T, D, J, Mp1)
+    EA, EAΣA = zeros(T, D, D, Mp1), zeros(T, D, D, Mp1)
+    E∂A, E∂AΣA = zeros(T, D, D, J, Mp1), zeros(T, D, D, J, Mp1)
+    F, Fp = zeros(T, D, Mp1), zeros(T, D, J, Mp1)
+    Fx, Fpx = zeros(T, D, D, Mp1), zeros(T, D, D, J, Mp1)
+    for (ε, w) in zip(_gaussNodes(σ, n)...)
+        Xq = X★ .+ ε'
+        _atEachTime!(F, bd.f!, Xq, p, tt, Mp1)
+        _atEachTime!(Fp, bd.∇ₚf!, Xq, p, tt, Mp1)
+        _atEachTime!(Fx, bd.∇ₓf!, Xq, p, tt, Mp1)
+        _atEachTime!(Fpx, bd.∇ₚ∇ₓf!, Xq, p, tt, Mp1)
+        EF .+= w .* F
+        EFp .+= w .* Fp
+        EA .+= w .* Fx
+        E∂A .+= w .* Fpx
+        @tullio EAΣA[d,d2,m] += w * Fx[d,a,m] * σ²[a] * Fx[d2,a,m]
+        @tullio E∂AΣA[d,d2,j,m] += w * Fpx[d,a,j,m] * σ²[a] * Fx[d2,a,m]
+    end
+    r = vec(Φ * permutedims(EF)) + vec(Φ̇ * X★)
+    @tullio G[k,d,j] := Φ[k,m] * EFp[d,j,m]
+    ## L_m = Φ[:,m] ⊗ A_m + Φ̇[:,m] ⊗ I (A = ∇ₓf), so E[L_m Σ L_mᵀ] needs only E[AΣAᵀ] and E[A] per time
+    @tullio S[k,d,k2,d2] := Φ[k,m] * Φ[k2,m] * EAΣA[d,d2,m] + Φ[k,m] * Φ̇[k2,m] * EA[d,d2,m] * σ²[d2] +
+        Φ̇[k,m] * Φ[k2,m] * σ²[d] * EA[d2,d,m]
+    ΦΦ̇ = Φ̇ * Φ̇'
+    for d in 1:D
+        S[:,d,:,d] .+= σ²[d] .* ΦΦ̇
+    end
+    @tullio P[k,d,k2,d2,j] := Φ[k,m] * Φ[k2,m] * E∂AΣA[d,d2,j,m] + Φ[k,m] * Φ̇[k2,m] * E∂A[d,d2,j,m] * σ²[d2]
+    (; r, G=reshape(G, K*D, J), S=reshape(S, K*D, K*D), P=reshape(P, K*D, K*D, J))
+end
+
+"""The three estimating equations (IRLS, m, MLE) of the mean weak form (see `_meanWeak`) at p."""
+function _meanScores(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix,
+    Φ̇::AbstractMatrix, σ::AbstractVector, p::AbstractVector; n::Int=10)
+    w = _meanWeak(bd, tt, X★, Φ, Φ̇, σ, p; n)
+    Sf = cholesky(Symmetric(w.S))
+    y = Sf \ w.r
+    ψI = w.G' * y
+    c = [dot(y, view(w.P,:,:,j) * y) for j in 1:bd.J]            # ½yᵀ∂ⱼS̄y
+    d = [tr(Sf \ view(w.P,:,:,j)) for j in 1:bd.J]                # ½tr(S̄⁻¹∂ⱼS̄)
+    (IRLS=ψI, m=ψI - c, MLE=ψI - c + d)
+end
+
+"""
+Root of score(p, s) = 0 at s = 1 by continuation in s from the root p₀ at s = 0 (Newton at each step; the steps are
+halved, down to 1/64, when Newton fails). Returns (p, converged).
+"""
+function _continuationRoot(score::Function, p₀::AbstractVector{<:Real}; steps::Int=2)
+    p, s = float.(collect(p₀)), 0.0
+    Δs = 1.0 / steps
+    while s < 1
+        t = min(1.0, s + Δs)
+        q, ok = _biasRoot(x -> score(x, t), p)
+        if ok
+            p, s = q, t
+        else
+            Δs /= 2
+            Δs < 1/64 && return p, false
+        end
+    end
+    p, true
+end
+
+"""
+    meanShiftExact(bd, tt, X★, Φ, Φ̇, σ, p★; bdh=nothing, n=10)
+
+β_h^exact for each estimator (m, MLE, IRLS), deterministic: the root p̄_f of the estimating equation with r, ∂ₚr, S
+and ∂ₚS replaced by their exact means over the noise at the noise-free data X★ (Gauss–Hermite with n nodes per noisy
+state; exact for polynomial drifts when n ≥ (degree of (∇ₓf)² + 1)/2), minus the reference root p̄_h:
+- with `bdh` (the heat-corrected drift for the true σ), p̄_h is the root of h's mean equation (r̄_h = r_f(p;X★), and
+  h's own mean S̄_h). This is the deterministic counterpart of E[p̂_f - p̂_h]; the error is the interaction of the mean
+  shift with the other bias sources, O(σ⁴Δt).
+- without it, p̄_h is the noise-free root p̂(X★) of the same estimator: the same for m and IRLS up to the integration
+  error, but for the MLE it leaves the change of the log-det term between S̄_h and S(X★), O(σ⁴ΔtN).
+p̄_f goes by continuation in σ from the noise-free root, p̄_h by Newton from it. Returns `(; m, MLE, IRLS)`, each
+`(; β_h_exact, p̄_f, p̄_h, p̂₀, converged)`.
+"""
+function meanShiftExact(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix,
+    Φ̇::AbstractMatrix, σ::AbstractVector, p★::AbstractVector; bdh::Union{Nothing,BiasDerivatives}=nothing,
+    n::Int=10)
+    one(e) = begin
+        p̂₀, ok₀ = _biasRoot(p -> getfield(_meanScores(bd, tt, X★, Φ, Φ̇, σ, p; n=1), e), p★)
+        p̄_f, ok_f = _continuationRoot((p, s) -> getfield(_meanScores(bd, tt, X★, Φ, Φ̇, s .* σ, p; n), e), p̂₀)
+        # h's mean equation has r̄_h = r_f(p;X★) at the full σ, so its root is close to p̂₀: plain Newton from there
+        p̄_h, ok_h = isnothing(bdh) ? (p̂₀, true) :
+            _biasRoot(p -> getfield(_meanScores(bdh, tt, X★, Φ, Φ̇, σ, p; n), e), p̂₀)
+        (; β_h_exact=p̄_f - p̄_h, p̄_f, p̄_h, p̂₀, converged=ok₀ && ok_f && ok_h)
+    end
+    (; m=one(:m), MLE=one(:MLE), IRLS=one(:IRLS))
+end

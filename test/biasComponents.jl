@@ -82,4 +82,26 @@ include("biasSetup.jl")
         qh = quadratureBias(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, bp.p★; X=bp.X★ + Z, bdfit=bdh)
         @test all(e -> isapprox(getfield(qh, e).β_q, getfield(q, e).β_q; rtol=1e-2), (:m, :MLE, :IRLS))
     end
+    @testset "β_h^exact: the mean estimating equation (meanShiftExact)" begin
+        p = [1.1, 0.9]
+        # one Gauss–Hermite node is the noise-free data: the same scores as _biasScores at X*
+        a = WENDy._meanScores(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, p; n=1)
+        b = _biasScores(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, p)
+        @test all(e -> getfield(a, e) ≈ getfield(b, e), (:m, :MLE, :IRLS))
+        ex = meanShiftExact(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, bp.p★)
+        ex3 = meanShiftExact(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, bp.p★; n=3)
+        for e in (:m, :MLE, :IRLS)
+            x = getfield(ex, e)
+            @test x.converged
+            @test x.p̂₀ ≈ rootAt(bp, zero(bp.X★), e; exact=false)[1] rtol=1e-10
+            # the logistic drift is quadratic, so 3 nodes are already exact
+            @test getfield(ex3, e).β_h_exact ≈ x.β_h_exact rtol=1e-10
+            # the second-order β_h is its leading term (O(σ²) relative)
+            @test x.β_h_exact ≈ getfield(bc, e).β_h rtol=5e-3
+        end
+        # u' = -pu: the means are the values at X*, β_h^exact = 0
+        bpd = biasProblem(biasDecay!, decayU, [0.5], 1.0, collect(0:0.1:10), 0.01)
+        exd = meanShiftExact(bpd.bd, bpd.tt, bpd.X★, bpd.Φ, bpd.Φ̇, bpd.σ, bpd.p★; n=3)
+        @test all(e -> abs(only(getfield(exd, e).β_h_exact)) < 1e-12, (:m, :MLE, :IRLS))
+    end
 end
