@@ -223,19 +223,56 @@ function _biasScores(bd::BiasDerivatives, tt::AbstractVector, X::AbstractMatrix,
     d = [dot(S⁻¹LΣ, view(wS.∂L,:,:,j)) for j in 1:J]       # ½tr(S⁻¹∂ⱼS)
     (IRLS=ψI, m=ψI - c, MLE=ψI - c + d)
 end
-"""
-    _biasRoot(score, p₀; tol=1e-13, maxiters=50)
+"""Central finite-difference jacobian of score at p (ψ = score(p) is not used; Float64, so the score runs on BLAS)."""
+function _fdJacobian(score::Function, p::AbstractVector{<:Real})
+    cols = map(eachindex(p)) do j
+        h = 1e-5 * (1 + abs(p[j]))
+        e = zeros(length(p)); e[j] = h
+        (score(p + e) - score(p - e)) / (2h)
+    end
+    reduce(hcat, cols)
+end
 
-Newton's method for score(p) = 0 from p₀ with a ForwardDiff jacobian. Returns (p, converged).
 """
-function _biasRoot(score::Function, p₀::AbstractVector{<:Real}; tol::Real=1e-13, maxiters::Int=50)
+    _biasRoot(score, p₀; jac=nothing, tol=1e-13, maxiters=50)
+
+score(p) = 0 by Newton's method from p₀ with a finite-difference jacobian (Float64 scores, BLAS), kept as long as the
+steps shrink by 5× or more (chord steps) and recomputed when they do not, with backtracking on ‖score‖. `jac`, if
+given, is the first jacobian (e.g. from the noise-free problem). Converged when the step is below tol relative, or below 1e-11 relative and no
+longer shrinking (the round-off floor of the score). Returns (p, converged).
+"""
+function _biasRoot(score::Function, p₀::AbstractVector{<:Real}; jac::Union{Nothing,AbstractMatrix}=nothing,
+    tol::Real=1e-13, maxiters::Int=50)
     p = float.(collect(p₀))
+    F = lu(isnothing(jac) ? _fdJacobian(score, p) : jac; check=false)
+    fresh, nΔprev = isnothing(jac), Inf
+    ψ = score(p)
     for _ in 1:maxiters
-        ψ = score(p)
         all(isfinite, ψ) || return p, false
-        Δ = ForwardDiff.jacobian(score, p) \ ψ
-        p -= Δ
-        norm(Δ) <= tol * (1 + norm(p)) && return p, true
+        issuccess(F) || return p, false
+        Δ = F \ ψ
+        # backtracking on ‖ψ‖: the scores can be strongly nonlinear along poorly identified directions
+        t, q, ψq = 1.0, p - Δ, score(p - Δ)
+        while !(all(isfinite, ψq) && norm(ψq) < norm(ψ)) && t > 1/64
+            t /= 2
+            q = p - t * Δ
+            ψq = score(q)
+        end
+        if !(all(isfinite, ψq) && norm(ψq) <= norm(ψ))
+            fresh && return p, norm(Δ) <= 1e-11 * (1 + norm(p))   # no descent even with a new jacobian
+            F, fresh = lu(_fdJacobian(score, p); check=false), true
+            continue
+        end
+        p, ψ = q, ψq
+        nΔ = t * norm(Δ)
+        nΔ <= tol * (1 + norm(p)) && return p, true
+        (nΔ <= 1e-11 * (1 + norm(p)) && nΔ > nΔprev / 2) && return p, true
+        if (nΔ > nΔprev / 5 || t < 1) && !fresh   # slow or damped chord: new jacobian
+            F, fresh = lu(_fdJacobian(score, p); check=false), true
+        else
+            fresh = false
+        end
+        nΔprev = nΔ
     end
     p, false
 end
@@ -259,13 +296,17 @@ The mean-shift bias from one data set U: for each estimator (m, MLE, IRLS), the 
 f) and p̂_h (built with `bdh`, the heat-corrected drift h for the true σ: `biasDerivatives(h!, D, J)`) at the same
 data and test functions, and β_h = p̂_f - p̂_h. Its mean over noise draws is β_h of Lemma H exactly (to all orders in
 σ); a single draw is an unbiased estimate. p₀ starts the root of f; p̂_f starts the root of h. S is built from the
-drift of each fit (as refitting with h does), at XS. Returns `(; m, MLE, IRLS)`, each `(; β_h, p̂_f, p̂_h, converged)`.
+drift of each fit (as refitting with h does), at XS. `jac`, a NamedTuple (m, MLE, IRLS) of score jacobians near the
+root (`biasJacobians`), starts every root with them; without it one jacobian per estimator is computed at p₀. Returns `(; m, MLE, IRLS)`, each `(; β_h, p̂_f, p̂_h, converged)`.
 """
 function meanShiftBias(bd::BiasDerivatives, bdh::BiasDerivatives, tt::AbstractVector, U::AbstractMatrix,
-    Φ::AbstractMatrix, Φ̇::AbstractMatrix, σ::AbstractVector, p₀::AbstractVector; XS::AbstractMatrix=U)
+    Φ::AbstractMatrix, Φ̇::AbstractMatrix, σ::AbstractVector, p₀::AbstractVector; XS::AbstractMatrix=U,
+    jac::Union{Nothing,NamedTuple}=nothing)
     one(e) = begin
-        p̂_f, ok_f = _biasRoot(p -> getfield(_biasScores(bd, tt, U, Φ, Φ̇, σ, p; XS), e), p₀)
-        p̂_h, ok_h = _biasRoot(p -> getfield(_biasScores(bdh, tt, U, Φ, Φ̇, σ, p; XS), e), p̂_f)
+        sf = p -> getfield(_biasScores(bd, tt, U, Φ, Φ̇, σ, p; XS), e)
+        J₀ = isnothing(jac) ? _fdJacobian(sf, p₀) : getfield(jac, e)
+        p̂_f, ok_f = _biasRoot(sf, p₀; jac=J₀)
+        p̂_h, ok_h = _biasRoot(p -> getfield(_biasScores(bdh, tt, U, Φ, Φ̇, σ, p; XS), e), p̂_f; jac=J₀)
         (; β_h=p̂_f - p̂_h, p̂_f, p̂_h, converged=ok_f && ok_h)
     end
     (; m=one(:m), MLE=one(:MLE), IRLS=one(:IRLS))
@@ -284,7 +325,7 @@ Returns `(; m, MLE, IRLS, β_q_lin, e_q, size, N)`, each estimator `(; β_q, p̂
 """
 function quadratureBias(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix,
     Φ̇::AbstractMatrix, σ::AbstractVector, p★::AbstractVector; X::AbstractMatrix=X★, bdfit::BiasDerivatives=bd,
-    p₀::AbstractVector=p★)
+    p₀::AbstractVector=p★, jac::Union{Nothing,NamedTuple}=nothing)
     Mp1 = size(Φ, 2)
     w = _denseWeak(bd, tt, X★, Φ, Φ̇, p★)
     e_q = w.r
@@ -293,8 +334,10 @@ function quadratureBias(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractM
     S⁻¹G = Sf \ w.G
     β_q_lin = -((w.G' * S⁻¹G) \ (S⁻¹G' * e_q))
     one(e) = begin
-        p̂, ok = _biasRoot(p -> getfield(_biasScores(bdfit, tt, X, Φ, Φ̇, σ, p), e), p₀)
-        p̂₀, ok₀ = _biasRoot(p -> getfield(_biasScores(bdfit, tt, X, Φ, Φ̇, σ, p; r₀=e_q), e), p̂)
+        sc = p -> getfield(_biasScores(bdfit, tt, X, Φ, Φ̇, σ, p), e)
+        J₀ = isnothing(jac) ? _fdJacobian(sc, p₀) : getfield(jac, e)
+        p̂, ok = _biasRoot(sc, p₀; jac=J₀)
+        p̂₀, ok₀ = _biasRoot(p -> getfield(_biasScores(bdfit, tt, X, Φ, Φ̇, σ, p; r₀=e_q), e), p̂; jac=J₀)
         (; β_q=p̂ - p̂₀, p̂, p̂₀, converged=ok && ok₀)
     end
     (; m=one(:m), MLE=one(:MLE), IRLS=one(:IRLS), β_q_lin, e_q, size=sqrt(dot(e_q, Sf \ e_q)), N=length(e_q))
@@ -386,12 +429,13 @@ end
 Root of score(p, s) = 0 at s = 1 by continuation in s from the root p₀ at s = 0 (Newton at each step; the steps are
 halved, down to 1/64, when Newton fails). Returns (p, converged).
 """
-function _continuationRoot(score::Function, p₀::AbstractVector{<:Real}; steps::Int=2)
+function _continuationRoot(score::Function, p₀::AbstractVector{<:Real}; steps::Int=2,
+    jac::Union{Nothing,AbstractMatrix}=nothing)
     p, s = float.(collect(p₀)), 0.0
     Δs = 1.0 / steps
     while s < 1
         t = min(1.0, s + Δs)
-        q, ok = _biasRoot(x -> score(x, t), p)
+        q, ok = _biasRoot(x -> score(x, t), p; jac)
         if ok
             p, s = q, t
         else
@@ -420,12 +464,26 @@ function meanShiftExact(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractM
     Φ̇::AbstractMatrix, σ::AbstractVector, p★::AbstractVector; bdh::Union{Nothing,BiasDerivatives}=nothing,
     n::Int=10)
     one(e) = begin
-        p̂₀, ok₀ = _biasRoot(p -> getfield(_meanScores(bd, tt, X★, Φ, Φ̇, σ, p; n=1), e), p★)
-        p̄_f, ok_f = _continuationRoot((p, s) -> getfield(_meanScores(bd, tt, X★, Φ, Φ̇, s .* σ, p; n), e), p̂₀)
+        s₀ = p -> getfield(_meanScores(bd, tt, X★, Φ, Φ̇, σ, p; n=1), e)
+        J₀ = _fdJacobian(s₀, p★)
+        p̂₀, ok₀ = _biasRoot(s₀, p★; jac=J₀)
+        p̄_f, ok_f = _continuationRoot((p, s) -> getfield(_meanScores(bd, tt, X★, Φ, Φ̇, s .* σ, p; n), e), p̂₀; jac=J₀)
         # h's mean equation has r̄_h = r_f(p;X★) at the full σ, so its root is close to p̂₀: plain Newton from there
         p̄_h, ok_h = isnothing(bdh) ? (p̂₀, true) :
-            _biasRoot(p -> getfield(_meanScores(bdh, tt, X★, Φ, Φ̇, σ, p; n), e), p̂₀)
+            _biasRoot(p -> getfield(_meanScores(bdh, tt, X★, Φ, Φ̇, σ, p; n), e), p̂₀; jac=J₀)
         (; β_h_exact=p̄_f - p̄_h, p̄_f, p̄_h, p̂₀, converged=ok₀ && ok_f && ok_h)
     end
     (; m=one(:m), MLE=one(:MLE), IRLS=one(:IRLS))
 end
+
+"""
+    biasJacobians(bd, tt, X★, Φ, Φ̇, σ, p★)
+
+The score jacobians of the three estimators (m, MLE, IRLS) at the noise-free data and p★ (finite differences, once), to pass
+as `jac` to `meanShiftBias` and `quadratureBias`: every root then starts with them (chord steps, one Float64
+score evaluation each) and needs a new jacobian only when the steps stop shrinking fast.
+"""
+biasJacobians(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix, Φ̇::AbstractMatrix,
+    σ::AbstractVector, p★::AbstractVector) =
+    NamedTuple{(:m, :MLE, :IRLS)}(Tuple(_fdJacobian(p -> getfield(_biasScores(bd, tt, X★, Φ, Φ̇, σ, p), e), p★)
+        for e in (:m, :MLE, :IRLS)))

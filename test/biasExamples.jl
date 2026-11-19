@@ -1,8 +1,9 @@
 ## β_h on the bias test examples (not in runtests.jl). Run from the WENDy.jl root:
-##     julia --project=test test/biasExamples.jl [pairs] [Mp1] [example...]
+##     julia --project=test test/biasExamples.jl [pairs] [Mp1,Mp1,...] [example...]
 ## For kaiser, froude and logLotkaVolterra (definitions and exact heat corrections copied from wendyScripts
 ## src/odes/, commit ed229aa, branch bias-examples), additive isotropic noise σ = ratio · rms(U*), test functions
-## from the noise-free data (fixed across draws), it compares three deterministic values of β_h with the Monte Carlo
+## held fixed across noise draws AND grids (FixedTestFunctions built once from the noise-free data on the coarsest grid,
+## so K and the functions ψₖ(t) are the same at every M), it compares three deterministic values of β_h with the Monte Carlo
 ## mean of p̂_f - p̂_h over antithetic pairs (the definition of β_h, Lemma H):
 ##   exact  meanShiftExact with h (roots of the mean estimating equations of f and h; error O(σ⁴Δt)), and
 ##          without h (reference: the noise-free root; MLE error O(σ⁴ΔtN))
@@ -56,52 +57,57 @@ function truthU(ex, Mp1)
 end
 
 fmt(x) = join((@sprintf("% .3e", v) for v in x), " ")
-function compare(name; ratios=(0.05, 0.1, 0.2), Mp1=513, pairs=16, seed=1)
+function compare(name; ratios=(0.05, 0.1), Mp1s=(257, 513, 1025, 2049), pairs=4, seed=1)
     ex = EXAMPLES[name]
-    tt, X★ = truthU(ex, Mp1)
-    D, J = size(X★, 2), length(ex.p)
-    Φ, Φ̇ = with_logger(NullLogger()) do
-        getTestFunctionMatrices(tt, X★, WENDyParameters())
+    D, J = length(ex.u₀), length(ex.p)
+    ttref, Xref = truthU(ex, first(Mp1s))
+    tf = with_logger(NullLogger()) do
+        FixedTestFunctions(ttref, Xref, WENDyParameters())
     end
     bd = biasDerivatives(ex.f, D, J)
-    println("## $name: Mp1 = $Mp1, K = $(size(Φ, 1)), J = $J, $pairs antithetic pairs")
+    println("## $name: J = $J, K = $(size(tf(ttref)[1], 1)) fixed test functions (reference Mp1 = $(first(Mp1s))), $pairs antithetic pairs")
     for ratio in ratios
-        σ = fill(ratio * sqrt(mean(abs2, X★)), D)
+        σ = fill(ratio * sqrt(mean(abs2, Xref)), D)
         bdh = biasDerivatives(ex.h(σ .^ 2), D, J)
-        bc = biasComponents(bd, tt, X★, Φ, Φ̇, σ, ex.p)
-        tex = @elapsed exact = meanShiftExact(bd, tt, X★, Φ, Φ̇, σ, ex.p; bdh)
-        exact0 = meanShiftExact(bd, tt, X★, Φ, Φ̇, σ, ex.p)
-        nf = meanShiftBias(bd, bdh, tt, X★, Φ, Φ̇, σ, ex.p)
-        rng = MersenneTwister(seed)
-        acc = Dict(e => Vector{Float64}[] for e in (:m, :MLE, :IRLS))
-        fails = 0
-        tmc = @elapsed for _ in 1:pairs
-            Z = randn(rng, size(X★)) .* σ'
-            r = [meanShiftBias(bd, bdh, tt, X★ + s*Z, Φ, Φ̇, σ, ex.p) for s in (1, -1)]
-            for e in (:m, :MLE, :IRLS)
-                a, b = getfield(r[1], e), getfield(r[2], e)
-                (a.converged && b.converged && norm(a.p̂_f - ex.p) < norm(ex.p)) || (fails += 1; continue)
-                push!(acc[e], (a.β_h + b.β_h)/2)
+        println("noise ratio $ratio (σ = $(round(σ[1], sigdigits=3)))")
+        for Mp1 in Mp1s
+            tt, X★ = truthU(ex, Mp1)
+            Φ, Φ̇ = tf(tt)
+            bc = biasComponents(bd, tt, X★, Φ, Φ̇, σ, ex.p)
+            tex = @elapsed exact = meanShiftExact(bd, tt, X★, Φ, Φ̇, σ, ex.p; bdh)
+            exact0 = meanShiftExact(bd, tt, X★, Φ, Φ̇, σ, ex.p)
+            jac = biasJacobians(bd, tt, X★, Φ, Φ̇, σ, ex.p)
+            nf = meanShiftBias(bd, bdh, tt, X★, Φ, Φ̇, σ, ex.p; jac)
+            rng = MersenneTwister(seed)
+            acc = Dict(e => Vector{Float64}[] for e in (:m, :MLE, :IRLS))
+            fails = 0
+            tmc = @elapsed for _ in 1:pairs
+                Z = randn(rng, size(X★)) .* σ'
+                r = [meanShiftBias(bd, bdh, tt, X★ + s*Z, Φ, Φ̇, σ, ex.p; jac) for s in (1, -1)]
+                for e in (:m, :MLE, :IRLS)
+                    a, b = getfield(r[1], e), getfield(r[2], e)
+                    (a.converged && b.converged && norm(a.p̂_f - ex.p) < norm(ex.p)) || (fails += 1; continue)
+                    push!(acc[e], (a.β_h + b.β_h)/2)
+                end
             end
-        end
-        println("noise ratio $ratio (σ = $(round(σ[1], sigdigits=3))): meanShiftExact $(round(tex, digits=1)) s, MC $(round(tmc, digits=1)) s, $fails failed")
-        println("  sd = $(fmt(bc.sd))")
-        for e in (:m, :MLE, :IRLS)
-            A = acc[e]; mc = mean(A); se = std(A)/sqrt(length(A))
-            x, x0, y, z = getfield(exact, e).β_h_exact, getfield(exact0, e).β_h_exact, getfield(nf, e).β_h, getfield(bc, e).β_h
-            rel(v) = norm(v - mc) / norm(mc)                                    # relative to ‖β_h‖
-            nse(v) = maximum(abs.(v - mc) ./ max.(se, 1e-14 * norm(mc)))       # worst parameter, in se
-            println("  $e  β_h (MC) = $(fmt(mc)) ± $(fmt(se))   β_h/sd = $(fmt(mc ./ bc.sd))")
-            getfield(exact, e).converged || println("     meanShiftExact did not converge: p̄_f = $(fmt(getfield(exact, e).p̄_f))")
-            @printf("     ‖error‖/‖β_h‖ (worst parameter in se):  exact %.2e (%.1f)   exact w/o h %.2e (%.1f)   X* %.2e (%.1f)   linear %.2e (%.1f)\n",
-                rel(x), nse(x), rel(x0), nse(x0), rel(y), nse(y), rel(z), nse(z))
+            println("  Mp1 = $Mp1: meanShiftExact $(round(tex, digits=1)) s, MC $(round(tmc, digits=1)) s, $fails failed; sd = $(fmt(bc.sd))")
+            for e in (:m, :MLE, :IRLS)
+                A = acc[e]; mc = mean(A); se = std(A)/sqrt(length(A))
+                getfield(exact, e).converged || println("     meanShiftExact did not converge: p̄_f = $(fmt(getfield(exact, e).p̄_f))")
+                x, x0, y, z = getfield(exact, e).β_h_exact, getfield(exact0, e).β_h_exact, getfield(nf, e).β_h, getfield(bc, e).β_h
+                rel(v) = norm(v - mc) / norm(mc)                                    # relative to ‖β_h‖
+                @printf("    %-4s ‖β_h‖/‖sd‖ %.3f, MC se/‖β_h‖ %.1e; ‖error‖/‖β_h‖: exact %.2e  exact w/o h %.2e  X* %.2e  linear %.2e\n",
+                    e, norm(mc ./ bc.sd), norm(se) / norm(mc), rel(x), rel(x0), rel(y), rel(z))
+            end
+            flush(stdout)
         end
     end
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    npairs, nMp1 = parse(Int, get(ARGS, 1, "16")), parse(Int, get(ARGS, 2, "513"))
+    npairs = parse(Int, get(ARGS, 1, "4"))
+    nMp1s = Tuple(parse.(Int, split(get(ARGS, 2, "257,513,1025,2049"), ",")))
     for name in (length(ARGS) > 2 ? ARGS[3:end] : ["logLotkaVolterra", "froude", "kaiser"])
-        compare(name; pairs=npairs, Mp1=nMp1)
+        compare(name; pairs=npairs, Mp1s=nMp1s)
     end
 end
