@@ -199,20 +199,22 @@ biasComponents(prob::WENDyProblem, p::AbstractVector{<:Real}; X::AbstractMatrix{
 ## removes β_h), and so is a constant r₀ (r₀ = r(p*;X*) removes the integration error, which the theory leaves out).
 ## The MLE score is ∇ℓ of WENDy.jl with diagReg = 0.
 """
-    _biasScores(bd, tt, X, Φ, Φ̇, σ, p; XS=X, μ=nothing, r₀=nothing)
+    _biasScores(bd, tt, X, Φ, Φ̇, σ, p; XS=X, ttS=tt, ΦS=Φ, Φ̇S=Φ̇, bdS=bd, μ=nothing, r₀=nothing)
 
-The three estimating equations (IRLS, m, MLE) at p as a NamedTuple of J-vectors (see the comment above).
+The three estimating equations (IRLS, m, MLE) at p as a NamedTuple of J-vectors (see the comment above). S is built
+from (bdS, ttS, XS, ΦS, Φ̇S), by default the residual's own: another grid gives the split estimators (r from one half
+of the data, S from the other, both with the same K test functions sampled on their own grid).
 """
 function _biasScores(bd::BiasDerivatives, tt::AbstractVector, X::AbstractMatrix, Φ::AbstractMatrix, Φ̇::AbstractMatrix,
-    σ::AbstractVector, p::AbstractVector; XS::AbstractMatrix=X, μ::Union{Nothing,Function}=nothing,
+    σ::AbstractVector, p::AbstractVector; XS::AbstractMatrix=X, ttS::AbstractVector=tt, ΦS::AbstractMatrix=Φ,
+    Φ̇S::AbstractMatrix=Φ̇, bdS::BiasDerivatives=bd, μ::Union{Nothing,Function}=nothing,
     r₀::Union{Nothing,AbstractVector}=nothing)
     (; J) = bd
-    Mp1 = size(Φ, 2)
     w = _denseWeak(bd, tt, X, Φ, Φ̇, p)
-    wS = XS === X ? w : _denseWeak(bd, tt, XS, Φ, Φ̇, p)
+    wS = XS === X && ΦS === Φ && bdS === bd ? w : _denseWeak(bdS, ttS, XS, ΦS, Φ̇S, p)
     r = isnothing(μ) ? w.r : w.r - μ(p)
     isnothing(r₀) || (r = r - r₀)
-    LΣ = wS.L .* _Σε(σ, Mp1)'
+    LΣ = wS.L .* _Σε(σ, size(ΦS, 2))'
     S = LΣ * wS.L'
     Sf = cholesky(Symmetric(S))
     y = Sf \ r
