@@ -1,7 +1,7 @@
 name = "WENDy"
 uuid = "d405da13-e5c5-4ff7-999e-699e6f93cd5d"
 authors = ["Nicholas Rummel"]
-version = "2.0.0"
+version = "2.1.0"
 
 [workspace]
 projects = ["test", "docs", "examples", "benchmark"]
