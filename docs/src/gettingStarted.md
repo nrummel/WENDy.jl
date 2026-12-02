@@ -52,9 +52,31 @@ WENDy.jl allows for the user to make use of several different solvers. This is d
 - For the maximum likelihood estimator one should select either:
     - `TrustRegion()` : (Default) Allows for both constrained and unconstrained problems
     - `ARCqK()` : Only for the unconstrained, but may lead to a different solution
+- For the Mahalanobis estimator, which minimizes $$m(p) = \tfrac12 r(p)^\top S(p)^{-1} r(p)$$ instead of the likelihood: `TrustRegion(objective=:mahalanobis)` (or `ARCqK(objective=:mahalanobis)`). See [Minimizing the Mahalanobis Distance](@ref).
 - `IRLS()` : This is (in general) a more computationally efficient solver that still incorporates covariance information from the weak-form residual, but frames a generalized least squares problem instead of a maximum likelihood estimator. 
 - `WLS()` : This simple minimizes the norm of the weak-form residual by posing either linear or nonlinear least squares problem. This is the most appropriate if there is no noise in the system. 
 - `HybridTrustRegionOELS(oe)` : Runs `TrustRegion()` and then uses the result to initialize the output error least squares problem `oe` (see below).
+
+## Minimizing the Mahalanobis Distance
+The weak form negative log-likelihood that the default solver minimizes has two parts,
+```math
+\ell(p) = \underbrace{\tfrac12\, r(p)^\top S(p)^{-1} r(p)}_{m(p)} + \tfrac12 \log\det S(p) + \tfrac{KD}{2}\log 2\pi ,
+```
+where $$r(p)$$ is the weak residual and $$S(p)$$ its covariance. The first part, $$m(p)$$, is the squared Mahalanobis distance of the weak residual from zero. WENDy.jl can minimize it on its own instead of $$\ell$$:
+```julia
+using WENDy: TrustRegion
+sol_m = solve(wendyProb, p₀; alg=TrustRegion(objective=:mahalanobis))
+sol_m.p̂   # the Mahalanobis estimate
+sol_m.alg # "TrustRegion(objective=:mahalanobis)"
+```
+The same trust region solver is used as for the maximum likelihood estimator, so box `constraints` are respected, and `params` (tolerances, iteration and time limits) apply as before. `ARCqK(objective=:mahalanobis)` is the unconstrained alternative.
+
+How it relates to the other weak form estimators:
+- **Maximum likelihood (`TrustRegion()`)** adds $$\tfrac12\log\det S(p)$$. Its gradient is an extra source of bias when the noise is not small, and $$m$$ does not have it. On the other hand, nothing in $$m$$ penalizes a large covariance, so $$m$$ can also decrease by moving to parameters that make $$S(p)$$ large; check that the estimate is sensible (for example with a forward solve, as in the [Examples](examples.md)).
+- **IRLS (`IRLS()`)** holds $$S$$ fixed at the previous iterate and solves a generalized least squares problem. Its fixed point solves $$\nabla r^\top S^{-1} r = 0$$, while the Mahalanobis estimator solves $$\nabla m = 0$$, which has the extra term $$-\tfrac12 y^\top \partial_j S\, y$$ with $$y = S^{-1}r$$ from the dependence of $$S$$ on $$p$$.
+- **Cost.** The hessian of $$m$$, `∇²m`, leaves out the curvature of the log-determinant, which is the most expensive part of `∇²ℓ` when there are many parameters. An iteration therefore costs about as much as a maximum likelihood iteration with `approxHessian=true` (see [`WENDyParameters`](@ref)); `approxHessian` itself has no effect here, since `∇²m` is the exact hessian of $$m$$.
+
+On a new problem it is worth computing both estimates from the same initial guess and comparing them (see the Goodwin example in [Examples](examples.md)).
 
 ## Output Error Least Squares
 A common technique is to minimize the output error, i.e. the difference between the data and a forward solve of the ODE. WENDy.jl provides a simple forward solve least squares solver for comparison as its own problem type. The forward solves use [OrdinaryDiffEq.jl](https://github.com/SciML/OrdinaryDiffEq.jl), which WENDy.jl only loads on request, so it must be loaded first (`using OrdinaryDiffEqRosenbrock` is enough for the default solver, Rodas5P):
@@ -67,4 +89,9 @@ sol.û₀ # estimated initial condition (nothing unless params.fsU0Free, the def
 ```
 
 ## Evaluating the Weak Form Likelihood
-The weak form negative log-likelihood and its derivatives can be evaluated directly with `ℓ(prob, p)`, `∇ℓ!(g, prob, p)` and `∇²ℓ!(H, prob, p)`, and the weak residual with `weakResidual!(r, prob, p)`, `weakJacobian!(∇r, prob, p)` and `weakCovariance(prob, p)`.
+The weak form negative log-likelihood and its derivatives can be evaluated directly with `ℓ(prob, p)`, `∇ℓ!(g, prob, p)` and `∇²ℓ!(H, prob, p)`, the Mahalanobis distance with [`m`](@ref)`(prob, p)`, `∇m!(g, prob, p)` and `∇²m!(H, prob, p)` (see [`∇m`](@ref) and [`∇²m`](@ref)), and the weak residual with `weakResidual!(r, prob, p)`, `weakJacobian!(∇r, prob, p)` and `weakCovariance(prob, p)`. These are the functions the solvers call, so they can also be handed to an optimizer of your choice:
+```julia
+using Optim
+res = optimize(p -> m(wendyProb, p), (g, p) -> ∇m!(g, wendyProb, p), (H, p) -> ∇²m!(H, wendyProb, p),
+    p₀, NewtonTrustRegion())
+```

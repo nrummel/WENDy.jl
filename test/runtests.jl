@@ -102,6 +102,17 @@ const CASES = [
             @test ∇²m!(hessℓ, prob, p) ≈ hessℓapproxref rtol=1e-8
             @test issymmetric(hessℓ)
             @test WENDy.∇²m(wsL, p) ≈ hessℓapproxref rtol=1e-8
+            # the Mahalanobis distance and its gradient
+            mref = q -> mahal_ref(prob, c.params, q)
+            gradmref = ForwardDiff.gradient(mref, p)
+            @test m(prob, p) ≈ mref(p) rtol=1e-10
+            @test WENDy.m(wsL, p) ≈ mref(p) rtol=1e-10
+            gradm = zeros(J)
+            @test ∇m!(gradm, prob, p) ≈ gradmref rtol=1e-8
+            @test WENDy.∇m(wsL, p) ≈ gradmref rtol=1e-8
+            @test ∇m(prob, p) ≈ gradm
+            # ℓ = m + ½log|S| + const, so ∇ℓ - ∇m is the log-det gradient
+            @test ℓ(prob, p) - m(prob, p) ≈ (logdet(weakCovariance(prob, p)) + KD*log(2pi))/2 rtol=1e-10
             # weak residual, its jacobian and covariance
             L, r = Lr_ref(prob, p)
             @test weakResidual!(zeros(KD), prob, p) ≈ r rtol=1e-12
@@ -134,12 +145,13 @@ const CASES = [
             @test prob.ws.Sfact === Sfact
             @test hessℓ ≈ hessℓref rtol=1e-8
             # the pieces cached at p (Lᵀy, vⱼ, the block contractions) give the same results whichever call comes first
-            for w in (prob.ws, wsL), order in ((:g, :m, :h), (:h, :m, :g), (:m, :h, :g), (:m, :g, :h))
+            for w in (prob.ws, wsL), order in ((:g, :m, :h, :gm), (:h, :m, :g, :gm), (:gm, :m, :h, :g), (:m, :gm, :g, :h))
                 WENDy.ℓ(w, p₂) # move away from p, dropping the caches
                 for k in order
                     k == :g && @test WENDy.∇ℓ(w, p) ≈ gradℓref rtol=1e-8
                     k == :m && @test WENDy.∇²m(w, p) ≈ hessℓapproxref rtol=1e-8
                     k == :h && @test WENDy.∇²ℓ(w, p) ≈ hessℓref rtol=1e-8
+                    k == :gm && @test WENDy.∇m(w, p) ≈ gradmref rtol=1e-8
                 end
             end
         end
@@ -169,6 +181,22 @@ const CASES = [
             @test relErr(s.p̂) < 0.1 && s.iterations > 0 && size(s.iterates, 1) == 2 && s.iterates[:,1] == p₀
             @test s.retcode == :success && s.alg == string(nameof(typeof(alg)))
         end
+        # the Mahalanobis estimator: a stationary point of m, near the MLE on this easy problem
+        for alg in (WENDy.TrustRegion(objective=:mahalanobis), WENDy.ARCqK(objective=:mahalanobis))
+            s = quiet(() -> solve(prob, p₀, c.params; alg=alg))
+            @test s.retcode == :success && s.iterates[:,1] == p₀ && relErr(s.p̂) < 0.1
+            @test norm(∇m(prob, s.p̂)) < 1e-3*norm(∇m(prob, p₀))
+            @test m(prob, s.p̂) <= m(prob, p̂) + 1e-8 # it minimizes m, the MLE does not
+            @test s.alg == string(nameof(typeof(alg)), "(objective=:mahalanobis)")
+        end
+        @test WENDy.TrustRegion().objective == :likelihood && WENDy.ARCqK().objective == :likelihood
+        @test_throws ArgumentError WENDy.TrustRegion(objective=:m)
+        # ... and with box constraints (the constrained trust region)
+        probc = with_logger(NullLogger()) do
+            WENDyProblem(tt, U, c.f!, 2; linearInParameters=true, params=c.params, constraints=[(0.0, 2.0), (0.0, 2.0)])
+        end
+        s = quiet(() -> solve(probc, p₀, c.params; alg=WENDy.TrustRegion(objective=:mahalanobis)))
+        @test s.retcode == :success && relErr(s.p̂) < 0.1 && all(0 .<= s.p̂ .<= 2)
         # IRLS stops at optimTimelimit with the last iterate
         s = quiet(() -> solve(prob, p₀, WENDyParameters(optimTimelimit=1e-9); alg=WENDy.IRLS()))
         @test s.retcode == :timelimit && s.iterations == 1 && size(s.iterates, 2) == 2 && s.p̂ == s.iterates[:,end]

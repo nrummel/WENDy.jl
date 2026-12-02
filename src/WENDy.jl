@@ -31,5 +31,5 @@ module WENDy
     include("wendyOptim.jl")
 
     export WENDyProblem, OutputErrorProblem, WENDyParameters, FixedTestFunctions, WENDySolution, solve, Normal, LogNormal
-    export ℓ, ∇ℓ, ∇ℓ!, ∇²ℓ, ∇²ℓ!, ∇²m, ∇²m!, weakResidual, weakResidual!, weakJacobian, weakJacobian!, weakCovariance, Ĉ, C_cons, C_∇²ℓ, oeResidual!, oeJacobian!
+    export ℓ, ∇ℓ, ∇ℓ!, ∇²ℓ, ∇²ℓ!, m, ∇m, ∇m!, ∇²m, ∇²m!, weakResidual, weakResidual!, weakJacobian, weakJacobian!, weakCovariance, Ĉ, C_cons, C_∇²ℓ, oeResidual!, oeJacobian!
 end # module WENDy

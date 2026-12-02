@@ -80,6 +80,8 @@ solve(wendyProb, p₀; alg=IRLS()) # Solves WENDy iterative re-weighted least sq
 # Both of the methods below optimize over the WENDy-MLE lost
 solve(wendyProb, p₀; alg=TrustRegion()) # trust region method (for constrained or unconstrained problems)
 solve(wendyProb, p₀; alg=ARCqK()) # adaptive regularized cubics (only for unconstrained problems)
+# Minimize the Mahalanobis distance m(p) = ½rᵀS⁻¹r instead of the likelihood
+solve(wendyProb, p₀; alg=TrustRegion(objective=:mahalanobis))
 nothing # hide 
 ```
 
@@ -165,6 +167,26 @@ plot(
     ] for d in 1:D),
     Layout(title="Goodwin Example",xaxis_title="time(s)", yaxis_title="State")
 )
+```
+### The Mahalanobis Estimator
+The default solver minimizes the weak form negative log-likelihood $$\ell(p) = m(p) + \tfrac12\log\det S(p) + \text{const}$$. The Mahalanobis estimator minimizes only $$m(p) = \tfrac12 r(p)^\top S(p)^{-1} r(p)$$ (see [Minimizing the Mahalanobis Distance](@ref) in Getting Started). It uses the same trust region solver, selected with the `objective` keyword:
+```@example goodwin
+using WENDy: TrustRegion
+phat_m = solve(wendyProb, p₀; alg=TrustRegion(objective=:mahalanobis))
+nothing # hide
+```
+Both estimates start from the same initial guess, and each is a local minimizer of its own objective, so they usually differ in both $$\ell$$ and $$m$$. With simulated data we can also see how close each is to the truth:
+```@example goodwin
+relErr(p) = norm(p - pstar) / norm(pstar)
+for (name, s) in ("maximum likelihood" => phat, "Mahalanobis" => phat_m)
+    println(rpad(name, 20), "rel. error ", round(relErr(s.p̂), sigdigits=3),
+        ",  ℓ = ", round(ℓ(wendyProb, s.p̂), sigdigits=6), ",  m = ", round(m(wendyProb, s.p̂), sigdigits=6),
+        ",  ", s.iterations, " iterations, ", s.retcode)
+end
+```
+The Mahalanobis distance, its gradient and hessian can also be evaluated directly, for example to check that the estimate is a stationary point of $$m$$:
+```@example goodwin
+norm(∇m(wendyProb, phat_m.p̂)), norm(∇m(wendyProb, p₀))
 ```
 ## SIR 
 The susceptible-infected-recovered (SIR) model is pervasive in epidemiology. This system describes an extension that allows for time delayed immunity (TDI) for parasitic diseases where there is a common source for infection.

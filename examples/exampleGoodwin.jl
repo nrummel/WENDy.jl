@@ -58,6 +58,13 @@ relErr = norm(p₀ - pstar) / norm(pstar)
 @time phat = solve(wendyProb, p₀)
 relErr = norm(phat.p̂ - pstar) / norm(pstar)
 @info "Relative Coefficient Error = $(relErr)"
+## Minimize the Mahalanobis distance m(p) = ½rᵀS⁻¹r instead of the likelihood ℓ(p) = m(p) + ½log|S| + const
+@info "Solving for the Mahalanobis estimator ..."
+using WENDy: TrustRegion
+@time phat_m = solve(wendyProb, p₀; alg=TrustRegion(objective=:mahalanobis))
+for (name, s) in ("maximum likelihood" => phat, "Mahalanobis" => phat_m)
+    @info "$name: relative coefficient error $(norm(s.p̂ - pstar) / norm(pstar)), ℓ = $(ℓ(wendyProb, s.p̂)), m = $(m(wendyProb, s.p̂)), $(s.iterations) iterations, $(s.retcode)"
+end
 ## plot the resutls 
 odeprob = ODEProblem(f!, u₀, tRng, phat.p̂)
 sol = solve_ode(odeprob; saveat=dt)

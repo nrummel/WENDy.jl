@@ -3,7 +3,7 @@ abstract type AbstractWENDySolver<:Function end
 # the iterates always start at p₀
 _fromStart(p₀, iterates) = !isempty(iterates) && iterates[:,1] == p₀ ? iterates : hcat(p₀, iterates)
 _solution(alg, p₀, p̂, iterations, iterates, retcode, start; û₀=nothing) =
-    WENDySolution(p̂, û₀, iterations, _fromStart(p₀, iterates), retcode, time() - start, string(nameof(typeof(alg))))
+    WENDySolution(p̂, û₀, iterations, _fromStart(p₀, iterates), retcode, time() - start, _algName(alg))
 # statuses of the underlying packages
 _retcode(r::Optim.MultivariateOptimizationResults) = Optim.converged(r) ? :success :
     Optim.iteration_limit_reached(r) ? :maxiters : r.stopped_by.time_limit ? :timelimit : :failed
@@ -78,13 +78,25 @@ function (alg::IRLS)(prob::WENDyProblem, p₀::AbstractVector{<:AbstractFloat}, 
         return _solution(alg, p₀, pnm1, maxIt, iterates, :maxiters, start)
     end
 end
-## Second order solvers over ℓ(p): objective(p) = ℓ(p), gradient!(gradℓ, p) = ∇ℓ(p), hessian!(hessℓ, p) = ∇²ℓ(p)
-_secondOrder(prob::WENDyProblem, params::WENDyParameters) = (
-    p -> ℓ(prob, p),
-    (gradℓ, p) -> ∇ℓ!(gradℓ, prob, p),
-    # the approximate hessian drops the log-det curvature: ∇²ℓ = ∇²m + ∇²logdet, see ∇²ℓ in wendyWeakLikelihood.jl
-    params.approxHessian ? (hessℓ, p) -> ∇²m!(hessℓ, prob, p) : (hessℓ, p) -> ∇²ℓ!(hessℓ, prob, p)
-)
+## Second order solvers over ℓ(p) (objective = :likelihood, the default) or over the Mahalanobis distance m(p)
+## (objective = :mahalanobis): objective(p), gradient!(grad, p) and hessian!(hess, p) of the one chosen
+const OBJECTIVES = (:likelihood, :mahalanobis)
+function _checkObjective(objective::Symbol)
+    objective in OBJECTIVES || throw(ArgumentError("objective must be one of $(OBJECTIVES), got :$objective"))
+    objective
+end
+function _secondOrder(prob::WENDyProblem, params::WENDyParameters, objective::Symbol=:likelihood)
+    # ∇²m is the exact hessian of m, so approxHessian does not apply to it
+    objective == :mahalanobis && return (p -> m(prob, p), (g, p) -> ∇m!(g, prob, p), (H, p) -> ∇²m!(H, prob, p))
+    (
+        p -> ℓ(prob, p),
+        (gradℓ, p) -> ∇ℓ!(gradℓ, prob, p),
+        # the approximate hessian drops the log-det curvature: ∇²ℓ = ∇²m + ∇²logdet, see ∇²ℓ in wendyWeakLikelihood.jl
+        params.approxHessian ? (hessℓ, p) -> ∇²m!(hessℓ, prob, p) : (hessℓ, p) -> ∇²ℓ!(hessℓ, prob, p)
+    )
+end
+# the solver's name in WENDySolution.alg: the type, and the objective when it is not the default
+_algName(alg) = string(nameof(typeof(alg)))
 # These solvers accept a hessian vector product, so we build one that only recomputes H when p changes
 function _hessianVectorProduct(hessian!::Function, J::Int)
     pH = fill(NaN, J)
@@ -138,20 +150,42 @@ function _trustRegion_constrained(
     )
     (; p̂=out.solution, iterations=out.iter, iterates, retcode=_retcode(out.status))
 end
-struct TrustRegion<:AbstractWENDySolver end
+"""
+    TrustRegion(; objective=:likelihood)
+
+Trust region solver (the default of solve). It minimizes the weak form negative log-likelihood ℓ (`objective=:likelihood`,
+the weak form MLE) or the Mahalanobis distance m(p) = ½rᵀS⁻¹r (`objective=:mahalanobis`, see m). Box constraints of the
+WENDyProblem are respected either way. With `:likelihood`, params.approxHessian swaps ∇²ℓ for ∇²m (see
+WENDyParameters); with `:mahalanobis` the hessian is ∇²m, which is exact there.
+"""
+struct TrustRegion<:AbstractWENDySolver
+    objective::Symbol
+    TrustRegion(; objective::Symbol=:likelihood) = new(_checkObjective(objective))
+end
+_algName(alg::TrustRegion) = alg.objective == :likelihood ? "TrustRegion" : "TrustRegion(objective=:$(alg.objective))"
 function (alg::TrustRegion)(prob::WENDyProblem, p₀::AbstractVector{<:Real}, params::WENDyParameters; kwargs...)
     start = time()
-    objective, gradient!, hessian! = _secondOrder(prob, params)
+    objective, gradient!, hessian! = _secondOrder(prob, params, alg.objective)
     out = isnothing(prob.constraints) ?
         _trustRegion_unconstrained(objective, gradient!, hessian!, p₀, params; kwargs...) :
         _trustRegion_constrained(objective, gradient!, hessian!, p₀, params, prob.constraints, prob.dims; kwargs...)
     _solution(alg, p₀, out.p̂, out.iterations, out.iterates, out.retcode, start)
 end
 ## adaptive regularization with cubics
-struct ARCqK<:AbstractWENDySolver end
+"""
+    ARCqK(; objective=:likelihood)
+
+Adaptive regularization with cubics (unconstrained only) over ℓ (`objective=:likelihood`) or the Mahalanobis distance
+m (`objective=:mahalanobis`), as for TrustRegion.
+"""
+struct ARCqK<:AbstractWENDySolver
+    objective::Symbol
+    ARCqK(; objective::Symbol=:likelihood) = new(_checkObjective(objective))
+end
+_algName(alg::ARCqK) = alg.objective == :likelihood ? "ARCqK" : "ARCqK(objective=:$(alg.objective))"
 function (alg::ARCqK)(prob::WENDyProblem, p₀::AbstractVector{<:Real}, params::WENDyParameters; kwargs...)
     start = time()
-    objective, gradient!, hessian! = _secondOrder(prob, params)
+    objective, gradient!, hessian! = _secondOrder(prob, params, alg.objective)
     (; J) = prob.dims
     objgrad!(gradℓ, p) = (gradient!(gradℓ, p); (objective(p), gradℓ))
     iterates = zeros(J, 0)
@@ -236,8 +270,9 @@ Solve the inverse problem for the unknown parameters
 - alg::AbstractWENDySolver=TrustRegion() : (optional) Choice of solver
     - WLS : weak form least squares
     - IRLS : WENDy generalized least squares solver via iterative reweighted least squares
-    - TrustRegion : (default) optimize over the weak form negative log-likelihood with a trust region solver. This approximates the maximum likelhood estimator. Note: this is the only solver that will respect the constraints
-    - ARCqK : optimize over the weak form negative log-likelihood with adaptive regularized cubics algorithm
+    - TrustRegion() : (default) optimize over the weak form negative log-likelihood with a trust region solver. This approximates the maximum likelhood estimator. Note: this is the only solver that will respect the constraints
+    - TrustRegion(objective=:mahalanobis) : minimize the Mahalanobis distance m(p) = ½rᵀS⁻¹r instead (see m), with the same trust region solver and constraints
+    - ARCqK() : optimize over the weak form negative log-likelihood with adaptive regularized cubics algorithm (ARCqK(objective=:mahalanobis) for m)
     - HybridTrustRegionOELS(oe) : hybrid solver that first optimizes with the trust region solver then passes the result as an intialization to the output error least squares problem oe (an OutputErrorProblem)
 Returns a WENDySolution (the estimate p̂, iterations, iterates, retcode, time and the solver). For uncertainty
 in the estimate see Ĉ, C_cons and C_∇²ℓ. For output error least squares on its own see OutputErrorProblem.

@@ -5,7 +5,7 @@
 ##   3. Covariance strategies: how S(p) is formed and what each keeps at the current p (FactorCovariance,
 ##      BlockCovariance)
 ##   4. The workspace: what ℓ, ∇ℓ and ∇²ℓ share at the current p
-##   5. ℓ, ∇ℓ, ∇²m and ∇²ℓ = ∇²m + ∇²logdet, one method per covariance strategy
+##   5. ℓ, ∇ℓ, m, ∇m, ∇²m and ∇²ℓ = ∇²m + ∇²logdet, one method per covariance strategy
 ##
 ## Notation (as in the paper). The data X (Mp1 × D, log U for LogNormal noise) at times tt, the test functions Φ and
 ## Φ̇ (K × Mp1) and the noise levels σ give the weak residual r(p) = g(p) - b, with g(p) = vec(Φ F(p)),
@@ -411,6 +411,9 @@ function ℓ(ws::WENDyWorkspace, p::AbstractVector{<:Real})
     _update!(ws, p)
     (dot(ws.r, ws.y) + ws.logDet)/2 + ws.wform.dims.KD/2*log(2*pi)
 end
+## the Mahalanobis distance m(p) = ½rᵀS⁻¹r, the part of ℓ without the log-determinant (and the constant)
+m(ws::WENDyWorkspace, p::AbstractVector{<:Real}) = (_update!(ws, p); dot(ws.r, ws.y)/2)
+∇m(ws::WENDyWorkspace, p::AbstractVector{<:Real}) = (_update!(ws, p); ∇m(ws.cov, ws))
 ∇ℓ(ws::WENDyWorkspace, p::AbstractVector{<:Real}) = (_update!(ws, p); ∇ℓ(ws.cov, ws))
 ∇²m(ws::WENDyWorkspace, p::AbstractVector{<:Real}) = (_update!(ws, p); ∇²m(ws.cov, ws))
 ∇²ℓ(ws::WENDyWorkspace, p::AbstractVector{<:Real}) = (_update!(ws, p); ∇²ℓ(ws.cov, ws))
@@ -421,11 +424,10 @@ end
 both through Φ and B (section 2): vⱼ from ΦᵀY, and ⟨S⁻¹L, ∂ⱼL⟩ from T = _ΦᵀM(Φ, S⁻¹L) (D × Mp1 × D).
 """
 function ∇ℓ(c::FactorCovariance, ws::WENDyWorkspace)
-    (; y, diagReg) = ws
-    ∇m = _∇r!(ws)'y - (1-diagReg) * (_∇Lᵀy!(c, ws)' * _Lᵀy!(c, ws))
-    ∇logdet = (1-diagReg) * _∇L_dot(_B!(c, ws), _ΦᵀS⁻¹L!(c, ws))
-    ∇m + ∇logdet
+    ∇logdet = (1-ws.diagReg) * _∇L_dot(_B!(c, ws), _ΦᵀS⁻¹L!(c, ws))
+    ∇m(c, ws) + ∇logdet
 end
+∇m(c::FactorCovariance, ws::WENDyWorkspace) = _∇r!(ws)'ws.y - (1-ws.diagReg) * (_∇Lᵀy!(c, ws)' * _Lᵀy!(c, ws))
 """
 With the blocks, ½yᵀ∂ⱼSy = (1-δ)yᵀQⱼy and ½tr(S⁻¹∂ⱼS) = (1-δ)⟨S⁻¹, Qⱼ⟩, and since Qⱼ = ∑ₐqₐL̃ₐL̃ⱼ₊₁ᵀ both are
 ∑ₐqₐCₐ,ⱼ₊₁ for C = ⟨B, L̃ₐL̃ᵦᵀ⟩ with B = yyᵀ and S⁻¹. So ∇ℓ = ∇m + ∇logdet takes one contraction with B = S⁻¹ - yyᵀ:
@@ -435,6 +437,8 @@ function ∇ℓ(c::BlockCovariance, ws::WENDyWorkspace)
     (; wform, y, diagReg) = ws
     wform.G'y + (1-diagReg) * _C_S⁻¹_yy!(c, ws)[:,2:end]'c.q
 end
+# ∂ⱼm = Gⱼᵀy - ½yᵀ∂ⱼSy = Gⱼᵀy - (1-δ)∑ₐqₐC(yyᵀ)ₐ,ⱼ₊₁ (the contraction ∇²m also uses)
+∇m(c::BlockCovariance, ws::WENDyWorkspace) = ws.wform.G'ws.y - (1-ws.diagReg) * _C_yy!(c, ws)[:,2:end]'c.q
 """
 The hessian ∇²ℓ = ∇²m + ∇²logdet. With y = S⁻¹r, vⱼ = ∂ⱼLᵀy and W[:,j] = ∂ⱼSy = (1-δ)(∂ⱼL(Lᵀy) + Lvⱼ) (matvecs only):
     ∂ᵢⱼm      = ∂ᵢⱼrᵀy + ∂ᵢrᵀS⁻¹∂ⱼr - (S⁻¹∂ᵢr)ᵀWⱼ - (S⁻¹∂ⱼr)ᵀWᵢ + WᵢᵀS⁻¹Wⱼ - (1-δ)[vᵢᵀvⱼ + ⟨∂ᵢⱼL, y(Lᵀy)ᵀ⟩]

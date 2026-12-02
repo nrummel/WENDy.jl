@@ -34,6 +34,7 @@ On Julia 1.11 each subproject is a separate environment: run `Pkg.instantiate()`
     - Ordinary differential equations that are inhomogeneous in time
     - Box constraints for parameter spaces
 - Provides acceleration for problems that are linear in parameters 
+- Estimators: weak form maximum likelihood (default), the Mahalanobis estimator (minimizes ½rᵀS⁻¹r, `TrustRegion(objective=:mahalanobis)`), iteratively reweighted and plain weak form least squares, and output error least squares
 - Directly calls robust optimization algorithms that are well suited to an non-convex problems.
 - Creates efficient Julia functions for the likelihood function and its derivatives with minimal inputs from the end user.
 

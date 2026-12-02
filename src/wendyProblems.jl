@@ -153,12 +153,31 @@ Hessian of the weak form negative log-likelihood (∇²ℓ! writes it into hess�
 """
 ∇²ℓ(prob::WENDyProblem, p::AbstractVector{<:Real}) = ∇²ℓ(prob.ws, p)
 ∇²ℓ!(hessℓ::AbstractMatrix{<:Real}, prob::WENDyProblem, p::AbstractVector{<:Real}) = hessℓ .= ∇²ℓ(prob, p)
+## the Mahalanobis distance, its gradient and hessian
+"""
+    m(prob::WENDyProblem, p)
+
+Mahalanobis distance of the weak residual from zero, m(p) = ½r(p)ᵀS(p)⁻¹r(p): the weak form negative log-likelihood
+without its log-determinant (and constant), ℓ(p) = m(p) + ½log|S(p)| + (KD/2)log(2π). Its minimizer is the Mahalanobis
+estimator, which solve computes with `alg=TrustRegion(objective=:mahalanobis)` (see TrustRegion).
+"""
+m(prob::WENDyProblem, p::AbstractVector{<:Real}) = m(prob.ws, p)
+"""
+    ∇m(prob::WENDyProblem, p)
+    ∇m!(gradm, prob::WENDyProblem, p)
+
+Gradient of the Mahalanobis distance m(p) = ½rᵀS⁻¹r (∇m! writes it into gradm):
+∂ⱼm = ∂ⱼrᵀy - ½yᵀ∂ⱼS y with y = S⁻¹r. The second term is what separates it from the IRLS step, which holds S fixed.
+"""
+∇m(prob::WENDyProblem, p::AbstractVector{<:Real}) = ∇m(prob.ws, p)
+∇m!(gradm::AbstractVector{<:Real}, prob::WENDyProblem, p::AbstractVector{<:Real}) = gradm .= ∇m(prob, p)
 """
     ∇²m(prob::WENDyProblem, p)
     ∇²m!(hessm, prob::WENDyProblem, p)
 
 Hessian of the Mahalanobis part m(p) = ½rᵀS(p)⁻¹r of the weak form negative log-likelihood, so
-∇²ℓ = ∇²m + ∇²(½log|S|). This is the approximate hessian used with approxHessian = true (see WENDyParameters).
+∇²ℓ = ∇²m + ∇²(½log|S|). This is the approximate hessian used with approxHessian = true (see WENDyParameters), and
+the exact hessian when minimizing m itself (`TrustRegion(objective=:mahalanobis)`).
 """
 ∇²m(prob::WENDyProblem, p::AbstractVector{<:Real}) = ∇²m(prob.ws, p)
 ∇²m!(hessm::AbstractMatrix{<:Real}, prob::WENDyProblem, p::AbstractVector{<:Real}) = hessm .= ∇²m(prob, p)
