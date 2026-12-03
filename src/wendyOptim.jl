@@ -97,22 +97,22 @@ function _secondOrder(prob::WENDyProblem, params::WENDyParameters, objective::Sy
 end
 # the solver's name in WENDySolution.alg: the type, and the objective when it is not the default
 _algName(alg) = string(nameof(typeof(alg)))
-# params.optimStepTol for the JSOSolvers / AdaptiveRegularization solvers: check!(stats, x, accepted) is called from
-# their callback with the current iterate; after an accepted step of relative size ≤ optimStepTol it sets
-# stats.status = :user (which stops both) and hit[] = true, so that the stop is reported as :success (a :user status
-# set by the solver itself, e.g. ARCqK after too many unsuccessful steps, stays :failed). Rejected steps do not move x
-# and are not checked.
-function _stepStop(params::WENDyParameters, p₀::AbstractVector{<:Real})
+# params.optimStepTol for the JSOSolvers / AdaptiveRegularization solvers: check!(stats, step, x) is called from their
+# callback with the size of the iteration's step and the current iterate; when step ≤ optimStepTol·(1 + ‖x‖) it sets
+# stats.status = :user (which stops both) and hit[] = true, so that the stop is reported as :success (a :user status set
+# by the solver itself, e.g. ARCqK after too many unsuccessful steps, stays :failed).
+# tron (constrained TrustRegion) passes the step it computed, ‖solver.s‖, whether it was accepted or not: at the
+# round-off floor of the objective it rejects every step, so the accepted steps alone never become small (the last one
+# can be 1e-7 while the rejected ones shrink to nothing), and a rejected step is not a move of size 0. ARCqK calls the
+# callback only after successful iterations, so it passes ‖xₖ - xₖ₋₁‖.
+function _stepStop(params::WENDyParameters)
     tol = params.optimStepTol
-    xprev = float.(collect(p₀))
     hit = Ref(false)
-    function check!(stats, x, accepted::Bool)
-        (tol > 0 && accepted) || return nothing
-        if stats.status == :unknown && norm(x - xprev) <= tol * (1 + norm(x))
+    function check!(stats, step::Real, x)
+        if tol > 0 && stats.status == :unknown && step <= tol * (1 + norm(x))
             stats.status = :user
             hit[] = true
         end
-        xprev .= x
         nothing
     end
     check!, hit
@@ -155,8 +155,8 @@ function _trustRegion_constrained(
     objgrad!(gradℓ, p) = (gradient!(gradℓ, p); (objective(p), gradℓ))
     # store iterates in a callback
     iterates = zeros(J, 0)
-    stepStop!, stepHit = _stepStop(params, p₀)
-    _clbk(nlp, slvr, stats) = (iterates = hcat(iterates, slvr.x); stepStop!(stats, slvr.x, stats.step_status == :accepted); nothing)
+    stepStop!, stepHit = _stepStop(params)
+    _clbk(nlp, slvr, stats) = (iterates = hcat(iterates, slvr.x); stats.iter > 0 && stepStop!(stats, norm(slvr.s), slvr.x); nothing)
     lower = [Float64(r[1]) for r in constraints]
     upper = [Float64(r[2]) for r in constraints]
     nlp = NLPModel(p₀, lower, upper, objective; objgrad=objgrad!, hprod=_hessianVectorProduct(hessian!, J))
@@ -214,10 +214,16 @@ function (alg::ARCqK)(prob::WENDyProblem, p₀::AbstractVector{<:Real}, params::
     (; J) = prob.dims
     objgrad!(gradℓ, p) = (gradient!(gradℓ, p); (objective(p), gradℓ))
     iterates = zeros(J, 0)
-    # every callback after the first follows an accepted step (AdaptiveRegularization calls it once per successful
-    # iteration; after too many unsuccessful ones it has already set :user itself, which _stepStop leaves alone)
-    stepStop!, stepHit = _stepStop(params, p₀)
-    _clbk(nlp, solver, stats) = (iterates = hcat(iterates, stats.solution); stepStop!(stats, stats.solution, stats.iter > 0); nothing)
+    # every callback after the first follows a successful iteration (after too many unsuccessful ones AdaptiveRegularization
+    # has already set :user itself, which _stepStop leaves alone)
+    stepStop!, stepHit = _stepStop(params)
+    xprev = float.(collect(p₀))
+    _clbk(nlp, solver, stats) = begin
+        iterates = hcat(iterates, stats.solution)
+        stats.iter > 0 && stepStop!(stats, norm(stats.solution - xprev), stats.solution)
+        xprev .= stats.solution
+        nothing
+    end
     nlp = NLPModel(p₀, objective; objgrad=objgrad!, hprod=_hessianVectorProduct(hessian!, J))
     out = ARCqKOp(
         nlp,
