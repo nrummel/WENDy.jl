@@ -95,3 +95,48 @@ using Optim
 res = optimize(p -> m(wendyProb, p), (g, p) -> ∇m!(g, wendyProb, p), (H, p) -> ∇²m!(H, wendyProb, p),
     p₀, NewtonTrustRegion())
 ```
+
+## Compile Time and Registered Functions
+WENDy.jl traces `f!` with [Symbolics.jl](https://github.com/JuliaSymbolics/Symbolics.jl) and generates Julia code for the right hand side and its derivatives, including the second derivatives in $$p$$ that the hessians `∇²ℓ` and `∇²m` need. This code is compiled the first time it is called, and the compile time grows faster than linearly with the length of the generated code. For most models this takes seconds. It can take many minutes for a model with many parameters built from a nonlinear scalar function such as a sigmoid or a Hill function: Symbolics differentiates that function from its definition, so every entry of the hessian holds its own expanded copy of, for example, the third derivative of $$1/(1+e^{-s})$$.
+
+The remedy is to tell Symbolics what the function's derivatives are, so they stay single function calls that the generated code computes once and reuses. For example, the Wilson-Cowan model
+```math
+\dot{x}_k = a_k - b_k x_k + c_k\, S\Big(d_k - \sum_{j=1}^{D} W_{kj} x_j\Big), \qquad S(z) = \frac{1}{1+e^{-z}},
+```
+with the derivatives of the logistic function written in terms of $$S$$ itself:
+```julia
+using WENDy, Symbolics   # Symbolics must be in your environment for the two macros
+
+S(z)   = 1 / (1 + exp(-z))
+dS(z)  = (s = S(z); s * (1 - s))
+d2S(z) = (s = S(z); s * (1 - s) * (1 - 2s))
+d3S(z) = (s = S(z); s * (1 - s) * (1 - 6s + 6s^2))
+# Symbolics treats each as a function call instead of tracing through it ...
+@register_symbolic S(z)
+@register_symbolic dS(z)
+@register_symbolic d2S(z)
+@register_symbolic d3S(z)
+# ... and differentiates S → dS → d2S → d3S
+@register_derivative S(z) 1 dS(z)
+@register_derivative dS(z) 1 d2S(z)
+@register_derivative d2S(z) 1 d3S(z)
+
+function f!(du, x, p, t)   # p = [a; b; c; d; W row by row], D states, J = 4D + D² parameters
+    D = length(x)
+    for k in 1:D
+        s = p[3D+k]
+        for j in 1:D
+            s -= p[4D+(k-1)*D+j] * x[j]
+        end
+        du[k] = p[k] - p[D+k] * x[k] + p[2D+k] * S(s)
+    end
+    nothing
+end
+wendyProb = WENDyProblem(tt, U, f!, 4D + D^2)
+```
+A few things to keep in mind:
+- Register the function and every derivative down to the third: the hessians differentiate $$\nabla_x f$$ twice in $$p$$, so $$S$$ appears there differentiated three times.
+- Define and register them at the top level of your script or module, before building the `WENDyProblem`, since the generated code calls them by name.
+- They stay ordinary Julia functions, so the data simulation, forward solves and [`OutputErrorProblem`](@ref) use them as usual. The likelihood and its derivatives agree with those of the model written without registration up to rounding.
+
+For the Wilson-Cowan model with $$D = 9$$ states, $$J = 117$$ parameters and 1000 time points, registering $$S$$ shrinks the generated hessian code from 5.8 to 1.25 million characters and the first call of `∇²m` from about 16 minutes to about 1.3 minutes, with the same values to about 1e-15.
