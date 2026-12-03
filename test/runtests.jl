@@ -197,6 +197,17 @@ const CASES = [
         end
         s = quiet(() -> solve(probc, p₀, c.params; alg=WENDy.TrustRegion(objective=:mahalanobis)))
         @test s.retcode == :success && relErr(s.p̂) < 0.1 && all(0 .<= s.p̂ .<= 2)
+        # optimStepTol: with a gradient test it cannot meet (rtol 1e-15, atol 0), tron runs until it gives up; with a
+        # step tolerance it stops earlier, with :success, at the same point to within the tolerance
+        tight = WENDyParameters(Kmax=25, optimAbstol=0.0, optimReltol=1e-15)
+        stepped = WENDyParameters(Kmax=25, optimAbstol=0.0, optimReltol=1e-15, optimStepTol=1e-8)
+        alg = WENDy.TrustRegion(objective=:mahalanobis)
+        s₀ = quiet(() -> solve(probc, p₀, tight; alg))
+        s₁ = quiet(() -> solve(probc, p₀, stepped; alg))
+        @test s₁.retcode == :success && s₁.iterations < s₀.iterations
+        @test norm(s₁.p̂ - s₀.p̂) <= 1e-6 * norm(s₀.p̂)
+        a₁ = quiet(() -> solve(prob, p₀, stepped; alg=WENDy.ARCqK(objective=:mahalanobis)))
+        @test a₁.retcode == :success && norm(a₁.p̂ - s₀.p̂) <= 1e-6 * norm(s₀.p̂)
         # IRLS stops at optimTimelimit with the last iterate
         s = quiet(() -> solve(prob, p₀, WENDyParameters(optimTimelimit=1e-9); alg=WENDy.IRLS()))
         @test s.retcode == :timelimit && s.iterations == 1 && size(s.iterates, 2) == 2 && s.p̂ == s.iterates[:,end]

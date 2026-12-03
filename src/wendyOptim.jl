@@ -97,6 +97,26 @@ function _secondOrder(prob::WENDyProblem, params::WENDyParameters, objective::Sy
 end
 # the solver's name in WENDySolution.alg: the type, and the objective when it is not the default
 _algName(alg) = string(nameof(typeof(alg)))
+# params.optimStepTol for the JSOSolvers / AdaptiveRegularization solvers: check!(stats, x, accepted) is called from
+# their callback with the current iterate; after an accepted step of relative size ≤ optimStepTol it sets
+# stats.status = :user (which stops both) and hit[] = true, so that the stop is reported as :success (a :user status
+# set by the solver itself, e.g. ARCqK after too many unsuccessful steps, stays :failed). Rejected steps do not move x
+# and are not checked.
+function _stepStop(params::WENDyParameters, p₀::AbstractVector{<:Real})
+    tol = params.optimStepTol
+    xprev = float.(collect(p₀))
+    hit = Ref(false)
+    function check!(stats, x, accepted::Bool)
+        (tol > 0 && accepted) || return nothing
+        if stats.status == :unknown && norm(x - xprev) <= tol * (1 + norm(x))
+            stats.status = :user
+            hit[] = true
+        end
+        xprev .= x
+        nothing
+    end
+    check!, hit
+end
 # These solvers accept a hessian vector product, so we build one that only recomputes H when p changes
 function _hessianVectorProduct(hessian!::Function, J::Int)
     pH = fill(NaN, J)
@@ -135,7 +155,8 @@ function _trustRegion_constrained(
     objgrad!(gradℓ, p) = (gradient!(gradℓ, p); (objective(p), gradℓ))
     # store iterates in a callback
     iterates = zeros(J, 0)
-    _clbk(nlp, slvr, stats) = (iterates = hcat(iterates, slvr.x); nothing)
+    stepStop!, stepHit = _stepStop(params, p₀)
+    _clbk(nlp, slvr, stats) = (iterates = hcat(iterates, slvr.x); stepStop!(stats, slvr.x, stats.step_status == :accepted); nothing)
     lower = [Float64(r[1]) for r in constraints]
     upper = [Float64(r[2]) for r in constraints]
     nlp = NLPModel(p₀, lower, upper, objective; objgrad=objgrad!, hprod=_hessianVectorProduct(hessian!, J))
@@ -148,7 +169,7 @@ function _trustRegion_constrained(
         max_iter=params.optimMaxiters,
         max_time=params.optimTimelimit
     )
-    (; p̂=out.solution, iterations=out.iter, iterates, retcode=_retcode(out.status))
+    (; p̂=out.solution, iterations=out.iter, iterates, retcode=stepHit[] ? :success : _retcode(out.status))
 end
 """
     TrustRegion(; objective=:likelihood)
@@ -156,7 +177,10 @@ end
 Trust region solver (the default of solve). It minimizes the weak form negative log-likelihood ℓ (`objective=:likelihood`,
 the weak form MLE) or the Mahalanobis distance m(p) = ½rᵀS⁻¹r (`objective=:mahalanobis`, see m). Box constraints of the
 WENDyProblem are respected either way. With `:likelihood`, params.approxHessian swaps ∇²ℓ for ∇²m (see
-WENDyParameters); with `:mahalanobis` the hessian is ∇²m, which is exact there.
+WENDyParameters); with `:mahalanobis` the hessian is ∇²m, which is exact there. With constraints (JSOSolvers' tron) it
+stops on the gradient test (optimAbstol, optimReltol) or, when params.optimStepTol > 0, on a small accepted step; without
+them (Optim's NewtonTrustRegion) it stops on step size through x_reltol = optimReltol, x_abstol = optimAbstol, and
+optimStepTol is not used.
 """
 struct TrustRegion<:AbstractWENDySolver
     objective::Symbol
@@ -176,7 +200,8 @@ end
     ARCqK(; objective=:likelihood)
 
 Adaptive regularization with cubics (unconstrained only) over ℓ (`objective=:likelihood`) or the Mahalanobis distance
-m (`objective=:mahalanobis`), as for TrustRegion.
+m (`objective=:mahalanobis`), as for TrustRegion. Stops on the gradient test (optimAbstol, optimReltol) or, when
+params.optimStepTol > 0, on a small accepted step.
 """
 struct ARCqK<:AbstractWENDySolver
     objective::Symbol
@@ -189,7 +214,10 @@ function (alg::ARCqK)(prob::WENDyProblem, p₀::AbstractVector{<:Real}, params::
     (; J) = prob.dims
     objgrad!(gradℓ, p) = (gradient!(gradℓ, p); (objective(p), gradℓ))
     iterates = zeros(J, 0)
-    _clbk(nlp, solver, stats) = (iterates = hcat(iterates, stats.solution); nothing)
+    # every callback after the first follows an accepted step (AdaptiveRegularization calls it once per successful
+    # iteration; after too many unsuccessful ones it has already set :user itself, which _stepStop leaves alone)
+    stepStop!, stepHit = _stepStop(params, p₀)
+    _clbk(nlp, solver, stats) = (iterates = hcat(iterates, stats.solution); stepStop!(stats, stats.solution, stats.iter > 0); nothing)
     nlp = NLPModel(p₀, objective; objgrad=objgrad!, hprod=_hessianVectorProduct(hessian!, J))
     out = ARCqKOp(
         nlp,
@@ -200,7 +228,7 @@ function (alg::ARCqK)(prob::WENDyProblem, p₀::AbstractVector{<:Real}, params::
         max_iter=params.optimMaxiters,
         max_time=params.optimTimelimit,
     )
-    _solution(alg, p₀, out.solution, out.iter, iterates, _retcode(out.status), start)
+    _solution(alg, p₀, out.solution, out.iter, iterates, stepHit[] ? :success : _retcode(out.status), start)
 end
 ## Levenberg-Marquardt for min ½‖r(p)‖² given r!(r, p), ∇r!(∇r, p) and the length of r.
 ## Gives (; p̂, iterations, iterates, retcode), the iterates being every point the residual was evaluated at.
