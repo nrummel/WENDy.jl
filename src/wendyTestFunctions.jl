@@ -176,10 +176,13 @@ end
     SVD of Φ_full (the leading Kmax singular triplets when Φ_full is larger) and the number K of test functions
     kept: the largest K with condition number σ₁/σ_K ≤ maxTestFunCondNum, information ≤ minTestFunInfoNum and K ≤ Kmax
 """
-function _reduceTestFunctions(Φ_full::AbstractMatrix{<:Real}, maxTestFunCondNum::Real, minTestFunInfoNum::Real, Kmax::Int)
+## dense = true: the full SVD (deterministic; FixedTestFunctions, which does it once), else svds when Kmax is smaller
+## than both dimensions (ARPACK from a random start: its time and Φ vary between runs)
+function _reduceTestFunctions(Φ_full::AbstractMatrix{<:Real}, maxTestFunCondNum::Real, minTestFunInfoNum::Real, Kmax::Int;
+    dense::Bool=false)
     Kfull, Mp1 = size(Φ_full)
     Kmax = min(Kmax, Kfull, Mp1)
-    F = minimum(size(Φ_full)) <= Kmax ? svd(Φ_full) : svds(Φ_full, nsv=Kmax)[1]
+    F = dense || minimum(size(Φ_full)) <= Kmax ? svd(Φ_full) : svds(Φ_full, nsv=Kmax)[1]
     # Choose K off how quickly the singular values decay wrt to the max
     condNumbers = F.S[1] ./ F.S
     sumAllS = sum(F.S) + (min(Kfull, Mp1)-Kmax) * F.S[end] # upper bound on the sum of all singular values
@@ -320,7 +323,7 @@ function FixedTestFunctions(
         rr, cc, ss = _fullSet(tt, radii)
         Φ_full = _fullTestFunctionMatrix(tt, rr, cc, ss)
         @info "  Fixed test functions: K_full = $(length(rr)) on the reference grid, Mp1 = $(length(tt))"
-        F, _K = _reduceTestFunctions(Φ_full, maxTestFunCondNum, minTestFunInfoNum, isnothing(K) ? Kmax : max(K, Kmax))
+        F, _K = _reduceTestFunctions(Φ_full, maxTestFunCondNum, minTestFunInfoNum, isnothing(K) ? Kmax : max(K, Kmax); dense=true)
         K = isnothing(K) ? _K : min(K, length(F.S))
         FixedTestFunctions((Float64(tt[1]), Float64(tt[end])), rr, cc, ss, Matrix(F.U[:, 1:K]), F.S[1:K], length(tt))
     end
