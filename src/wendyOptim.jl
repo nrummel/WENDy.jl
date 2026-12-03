@@ -178,7 +178,7 @@ Trust region solver (the default of solve). It minimizes the weak form negative 
 the weak form MLE) or the Mahalanobis distance m(p) = ½rᵀS⁻¹r (`objective=:mahalanobis`, see m). Box constraints of the
 WENDyProblem are respected either way. With `:likelihood`, params.approxHessian swaps ∇²ℓ for ∇²m (see
 WENDyParameters); with `:mahalanobis` the hessian is ∇²m, which is exact there. With constraints (JSOSolvers' tron) it
-stops on the gradient test (optimAbstol, optimReltol) or, when params.optimStepTol > 0, on a small accepted step; without
+stops on the gradient test (optimAbstol, optimReltol) or, when params.optimStepTol > 0, on a small computed step (accepted or not); without
 them (Optim's NewtonTrustRegion) it stops on step size through x_reltol = optimReltol, x_abstol = optimAbstol, and
 optimStepTol is not used.
 """
