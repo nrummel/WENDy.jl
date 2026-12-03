@@ -2,6 +2,7 @@
 ## fixed test functions from the noise-free data, and the numerical second-order term of a root.
 using WENDy, LinearAlgebra, Random, Statistics, Logging, ForwardDiff
 using WENDy: _biasScores, _biasRoot, _μ₂, getTestFunctionMatrices
+using WENDy: biasDerivatives, biasComponents, biasJacobians, meanShiftBias, meanShiftExact, quadratureBias
 
 biasDecay!(du, u, p, t) = (du[1] = -p[1]*u[1]; nothing)
 biasLogistic!(du, u, p, t) = (du[1] = p[1]*u[1] - p[2]*u[1]^2; nothing)
