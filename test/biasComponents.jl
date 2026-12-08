@@ -114,4 +114,44 @@ include("biasSetup.jl")
         exd = meanShiftExact(bpd.bd, bpd.tt, bpd.X★, bpd.Φ, bpd.Φ̇, bpd.σ, bpd.p★; n=3)
         @test all(e -> abs(only(getfield(exd, e).β_h_exact)) < 1e-12, (:m, :MLE, :IRLS))
     end
+    @testset "analytic score jacobians against ForwardDiff" begin
+        # a drift nonlinear in p (the same data as the logistic at p = (1, 1)), so the ∂²r and ∂²L terms are not zero
+        nlLogistic!(du, u, p, t) = (du[1] = p[1] * u[1] * (1 - u[1] / p[2]); nothing)
+        bpn = biasProblem(nlLogistic!, logisticU, [1.0, 1.0], 0.05, collect(0:0.1:10), 0.05)
+        X = bpn.X★ + 0.05 * randn(MersenneTwister(1), size(bpn.X★))
+        p = [1.1, 0.9]
+        odd, even = 1:2:length(bpn.tt), 2:2:length(bpn.tt)
+        # own S; S from X★ (S*); split: r from the odd points, S from the even ones
+        variants = ((; Xr=X, tt=bpn.tt, Φ=bpn.Φ, Φ̇=bpn.Φ̇, kw=(;)),
+            (; Xr=X, tt=bpn.tt, Φ=bpn.Φ, Φ̇=bpn.Φ̇, kw=(; XS=bpn.X★)),
+            (; Xr=X[odd,:], tt=bpn.tt[odd], Φ=bpn.Φ[:,odd], Φ̇=bpn.Φ̇[:,odd],
+               kw=(; XS=X[even,:], ttS=bpn.tt[even], ΦS=bpn.Φ[:,even], Φ̇S=bpn.Φ̇[:,even])))
+        for v in variants
+            sc(q) = _biasScores(bpn.bd, v.tt, v.Xr, v.Φ, v.Φ̇, bpn.σ, q; v.kw...)   # generic in q: ForwardDiff
+            jac(e) = WENDy._biasScoresJac(bpn.bd, v.tt, v.Xr, v.Φ, v.Φ̇, bpn.σ, p, e; v.kw...)
+            for e in (:IRLS, :m, :MLE)
+                ψ, Jan = jac(e)
+                @test ψ ≈ getfield(sc(p), e) rtol=1e-12
+                @test Jan ≈ ForwardDiff.jacobian(q -> getfield(sc(q), e), p) rtol=1e-10
+            end
+            # the log-det part of the MLE alone (small next to m's)
+            @test jac(:MLE)[2] - jac(:m)[2] ≈ ForwardDiff.jacobian(q -> (s = sc(q); s.MLE - s.m), p) rtol=1e-10
+        end
+        # the mean scores (meanShiftExact), with noise (n = 3): the fast _meanScores is Float64 only, so ForwardDiff
+        # goes through the dense mean weak form (_meanWeak, generic in p) and the same three equations
+        function denseMean(q)
+            w = WENDy._meanWeak(bpn.bd, bpn.tt, bpn.X★, bpn.Φ, bpn.Φ̇, bpn.σ, q; n=3)
+            Sf = cholesky(Symmetric(w.S)); y = Sf \ w.r; ψI = w.G' * y
+            c = [dot(y, view(w.P,:,:,j) * y) for j in 1:bpn.J]
+            t = [tr(Sf \ view(w.P,:,:,j)) for j in 1:bpn.J]
+            (IRLS=ψI, m=ψI - c, MLE=ψI - c + t)
+        end
+        mjac(e) = WENDy._meanScoresJac(bpn.bd, bpn.tt, bpn.X★, bpn.Φ, bpn.Φ̇, bpn.σ, p, e; n=3)
+        for e in (:IRLS, :m, :MLE)
+            ψ, Jan = mjac(e)
+            @test ψ ≈ getfield(WENDy._meanScores(bpn.bd, bpn.tt, bpn.X★, bpn.Φ, bpn.Φ̇, bpn.σ, p; n=3), e) rtol=1e-12
+            @test Jan ≈ ForwardDiff.jacobian(q -> getfield(denseMean(q), e), p) rtol=1e-10
+        end
+        @test mjac(:MLE)[2] - mjac(:m)[2] ≈ ForwardDiff.jacobian(q -> (s = denseMean(q); s.MLE - s.m), p) rtol=1e-10
+    end
 end
