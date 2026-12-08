@@ -374,14 +374,14 @@ function _gaussNodes(σ::AbstractVector{<:Real}, n::Int)
 end
 
 """
-The mean weak form at the truth: r̄ (KD), Ḡ (KD × J), S̄ (KD × KD) and P̄ (KD × KD × J, P̄ⱼ = E[∂ⱼL Σ_ε Lᵀ], so
-∂ⱼS̄ = P̄ⱼ + P̄ⱼᵀ), each the exact mean over ε ~ N(0, diag(σ²)) independent in time, by n-point Gauss–Hermite
-quadrature per noisy state. n = 1 gives the values at X★ (no noise). Generic in p (ForwardDiff).
+The Gauss–Hermite means at each time point that the mean weak form needs, over ε ~ N(0, diag(σ²)) independent in time
+(n-point rule per noisy state; n = 1 is the noise-free X★), with A = ∇ₓf and ∂A = ∇ₚ∇ₓf:
+EF = E f, EFp = E ∇ₚf, EA = E A, EAΣA = E[AΣAᵀ], E∂A = E ∂ⱼA, E∂AΣA = E[∂ⱼA Σ Aᵀ]. Generic in p (ForwardDiff).
 """
-function _meanWeak(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix, Φ̇::AbstractMatrix,
-    σ::AbstractVector, p::AbstractVector; n::Int=10)
+function _meanMoments(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, σ::AbstractVector,
+    p::AbstractVector; n::Int=10)
     (; D, J) = bd
-    K, Mp1 = size(Φ)
+    Mp1 = size(X★, 1)
     T = promote_type(eltype(p), Float64)
     σ² = σ .^ 2
     EF, EFp = zeros(T, D, Mp1), zeros(T, D, J, Mp1)
@@ -402,6 +402,21 @@ function _meanWeak(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix
         @tullio EAΣA[d,d2,m] += w * Fx[d,a,m] * σ²[a] * Fx[d2,a,m]
         @tullio E∂AΣA[d,d2,j,m] += w * Fpx[d,a,j,m] * σ²[a] * Fx[d2,a,m]
     end
+    (; EF, EFp, EA, EAΣA, E∂A, E∂AΣA)
+end
+
+"""
+The mean weak form at the truth: r̄ (KD), Ḡ (KD × J), S̄ (KD × KD) and P̄ (KD × KD × J, P̄ⱼ = E[∂ⱼL Σ_ε Lᵀ], so
+∂ⱼS̄ = P̄ⱼ + P̄ⱼᵀ), each the exact mean over ε ~ N(0, diag(σ²)) independent in time, by n-point Gauss–Hermite
+quadrature per noisy state (_meanMoments). n = 1 gives the values at X★ (no noise). Generic in p (ForwardDiff). Dense
+(P̄ is KD × KD × J): the reference for _meanScores, which never forms P̄.
+"""
+function _meanWeak(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix, Φ̇::AbstractMatrix,
+    σ::AbstractVector, p::AbstractVector; n::Int=10)
+    (; D, J) = bd
+    K, Mp1 = size(Φ)
+    σ² = σ .^ 2
+    (; EF, EFp, EA, EAΣA, E∂A, E∂AΣA) = _meanMoments(bd, tt, X★, σ, p; n)
     r = vec(Φ * permutedims(EF)) + vec(Φ̇ * X★)
     @tullio G[k,d,j] := Φ[k,m] * EFp[d,j,m]
     ## L_m = Φ[:,m] ⊗ A_m + Φ̇[:,m] ⊗ I (A = ∇ₓf), so E[L_m Σ L_mᵀ] needs only E[AΣAᵀ] and E[A] per time
@@ -415,16 +430,55 @@ function _meanWeak(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix
     (; r, G=reshape(G, K*D, J), S=reshape(S, K*D, K*D), P=reshape(P, K*D, K*D, J))
 end
 
-"""The three estimating equations (IRLS, m, MLE) of the mean weak form (see `_meanWeak`) at p."""
+"""
+S̄ of the mean weak form as the product of one KD × 2Mp1D factor (one syrk), from _meanMoments' a:
+S̄ = L̄L̄ᵀ + L_V L_Vᵀ with L̄ = Φ ∘ (Āσ) + Φ̇ ⊗ diag(σ) (WENDy's L at Ā = E∇ₓf) and L_V = Φ ∘ R, RₘRₘᵀ = E[AΣAᵀ]ₘ - ĀₘΣĀₘᵀ
+(positive semidefinite: the covariance of A over the noise; R from its eigendecomposition at each time). Float64.
+"""
+function _meanS(a, Φ::AbstractMatrix, Φ̇::AbstractMatrix, σ::AbstractVector, dims::WENDyDims)
+    (; K, D, Mp1) = dims
+    Aσ = a.EA .* reshape(σ, 1, D, 1)
+    R = similar(Aσ)
+    for m in 1:Mp1
+        E = eigen(Symmetric(a.EAΣA[:,:,m] - Aσ[:,:,m] * Aσ[:,:,m]'))
+        R[:,:,m] = E.vectors * Diagonal(sqrt.(max.(E.values, 0)))
+    end
+    L₀ = zeros(K, D, Mp1, D)
+    for d in 1:D
+        L₀[:,d,:,d] = σ[d] .* Φ̇
+    end
+    Lf = [_expand(Φ, Aσ, dims) + reshape(L₀, K*D, Mp1*D)  _expand(Φ, R, dims)]
+    Symmetric(BLAS.syrk('U', 'N', 1.0, Lf))
+end
+
+"""
+The three estimating equations (IRLS, m, MLE) of the mean weak form (see `_meanWeak`) at p, without forming S̄ by
+contraction or P̄ at all (as in wendyWeakLikelihood.jl): S̄ from _meanS; with u = ΦᵀY, v = Φ̇ᵀY (Y = reshape(S̄⁻¹r̄, K, D)),
+    ½yᵀ∂ⱼS̄y = yᵀP̄ⱼy = ∑ₘ uₘᵀ E[∂ⱼAΣAᵀ]ₘ uₘ + uₘᵀ E[∂ⱼA]ₘ diag(σ²) vₘ,
+and ½tr(S̄⁻¹∂ⱼS̄) = tr(S̄⁻¹P̄ⱼ) from one solve Q = S̄⁻¹(Φ ⊗ I) shared by every j, contracted through _ΦᵀM with Φ and Φ̇.
+Matches the dense form (_meanWeak) to round-off; 14× faster at Kaiser 513 (0.37 → 0.027 s per call, one thread).
+Float64 p only (eigen, syrk); _meanWeak stays generic.
+"""
 function _meanScores(bd::BiasDerivatives, tt::AbstractVector, X★::AbstractMatrix, Φ::AbstractMatrix,
     Φ̇::AbstractMatrix, σ::AbstractVector, p::AbstractVector; n::Int=10)
-    w = _meanWeak(bd, tt, X★, Φ, Φ̇, σ, p; n)
-    Sf = cholesky(Symmetric(w.S))
-    y = Sf \ w.r
-    ψI = w.G' * y
-    c = [dot(y, view(w.P,:,:,j) * y) for j in 1:bd.J]            # ½yᵀ∂ⱼS̄y
-    d = [tr(Sf \ view(w.P,:,:,j)) for j in 1:bd.J]                # ½tr(S̄⁻¹∂ⱼS̄)
-    (IRLS=ψI, m=ψI - c, MLE=ψI - c + d)
+    (; D, J) = bd
+    K, Mp1 = size(Φ)
+    dims = WENDyDims(; D, J, Mp1, K)
+    σ² = σ .^ 2
+    a = _meanMoments(bd, tt, X★, σ, p; n)
+    E∂AΣA, E∂A = a.E∂AΣA, a.E∂A
+    r = vec(Φ * permutedims(a.EF)) + vec(Φ̇ * X★)
+    G = reshape(Φ * reshape(permutedims(a.EFp, (3, 1, 2)), Mp1, D*J), K*D, J)
+    Sf = cholesky(_meanS(a, Φ, Φ̇, σ, dims))
+    y = Sf \ r
+    ψI = G' * y
+    Y = reshape(y, K, D)
+    u, v = Φ' * Y, Φ̇' * Y
+    @tullio c[j] := u[m,d] * E∂AΣA[d,d2,j,m] * u[m,d2] + u[m,d] * E∂A[d,d2,j,m] * σ²[d2] * v[m,d2]
+    Q = Sf \ _ΦI(Φ, dims)
+    Zφ, Zφ̇ = _ΦᵀM(Φ, Q, dims), _ΦᵀM(Φ̇, Q, dims)
+    @tullio t[j] := Zφ[d2,m,d] * E∂AΣA[d,d2,j,m] + Zφ̇[d2,m,d] * E∂A[d,d2,j,m] * σ²[d2]
+    (IRLS=ψI, m=ψI - c, MLE=ψI - c + t)
 end
 
 """

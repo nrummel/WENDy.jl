@@ -88,6 +88,16 @@ include("biasSetup.jl")
         a = WENDy._meanScores(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, p; n=1)
         b = _biasScores(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, p)
         @test all(e -> getfield(a, e) ≈ getfield(b, e), (:m, :MLE, :IRLS))
+        # the fast scores (S̄ from one factor, P̄ never formed) against the dense mean weak form, with noise (n = 3)
+        w = WENDy._meanWeak(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, p; n=3)
+        Sf = cholesky(Symmetric(w.S)); y = Sf \ w.r; ψI = w.G' * y
+        c = [dot(y, view(w.P,:,:,j) * y) for j in 1:bp.J]
+        t = [tr(Sf \ view(w.P,:,:,j)) for j in 1:bp.J]
+        dense = (IRLS=ψI, m=ψI - c, MLE=ψI - c + t)
+        fast = WENDy._meanScores(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, p; n=3)
+        @test all(e -> isapprox(getfield(fast, e), getfield(dense, e); rtol=1e-10), (:m, :MLE, :IRLS))
+        dims = WENDy.WENDyDims(; D=bp.D, J=bp.J, Mp1=size(bp.Φ, 2), K=size(bp.Φ, 1))
+        @test WENDy._meanS(WENDy._meanMoments(bp.bd, bp.tt, bp.X★, bp.σ, p; n=3), bp.Φ, bp.Φ̇, bp.σ, dims) ≈ w.S rtol=1e-12
         ex = meanShiftExact(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, bp.p★)
         ex3 = meanShiftExact(bp.bd, bp.tt, bp.X★, bp.Φ, bp.Φ̇, bp.σ, bp.p★; n=3)
         for e in (:m, :MLE, :IRLS)
