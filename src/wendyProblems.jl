@@ -26,7 +26,7 @@ For the output error (forward solve) least squares problem see OutputErrorProble
 - _f!::Function : Right hand-side of the differential equation
     Must be of the form f!(du, u, p, t)
 - J::Int : number of parameters (to be estimated)
-- linearInParameters::Bool=false : (optional) specify whether the right hand side is `linear in parameters' for improved computational efficiency
+- linearInParameters::Bool=false : (optional) specify whether the right hand side is `linear in parameters' for improved computational efficiency. Affine counts: f(u, p, t) = f₀(u, t) + F(u, t)p, e.g. du[1] = u[2] with no parameter (checked when the problem is built: an ArgumentError if f is not affine in p)
 - noiseDist::Type{<:Distribution}=Normal : (optional) specify the distribution of the measurement noise. Choose either Normal for additive Gaussian noise of LogNormal for multiplicative LogNormal noise.
 - params::WENDyParameters : (optional) struct of hyper-parameters for the WENDy Algorithm (see the doc for WENDyParameters)
 - constraints=nothing : (optional) Linear box constraints for each parameter, ∀j ∈ [1, ⋯,J], ℓⱼ ≤ pⱼ ≤ uⱼ. Accepts constraints as a list of tuples, [(ℓ₁,u₁), ⋯]. Note: this only is compatible with the TrustRegion solver.

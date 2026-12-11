@@ -26,17 +26,20 @@
 ## So ∇ℓ costs one factorization of S, one solve with Mp1·D right hand sides and J inner products, and ∇²m needs only
 ## solves with J right hand sides (S⁻¹∇r and S⁻¹W). Only the curvature of logdet, ½tr(S⁻¹∂ᵢS S⁻¹∂ⱼS), needs the J
 ## matrices S⁻¹∂ⱼS. The second derivatives of r and L only enter through their contractions with y and with a
-## KD × Mp1D matrix, which are taken through Φ without forming ∇²r or ∇²L. When the ode is linear in p,
-## L(p) = L₀ + ∑ⱼpⱼL₁ⱼ with L₁ⱼ = ∂ⱼL = Φ ∘ B[:,:,j,:], so S is a quadratic form in q = [1; p] of the blocks L̃ₐL̃ᵦᵀ, computed once
+## KD × Mp1D matrix, which are taken through Φ without forming ∇²r or ∇²L. When the ode is linear (or affine) in p,
+## L(p) = L₀ + ∑ⱼpⱼL₁ⱼ with L₁ⱼ = ∂ⱼL = Φ ∘ B[:,:,j,:] (an affine f's part at p = 0 is in L₀, see LinearWeakForm), so S is
+## a quadratic form in q = [1; p] of the blocks L̃ₐL̃ᵦᵀ, computed once
 ## (BlockCovariance): after construction nothing touches the Mp1·D dimension.
 
 ## 1. Weak forms
 abstract type WeakForm end
 """
-Weak form of an ode that is linear in its parameters: r(p) = Gp - b, and ∇ₓf is linear in p too, so the factor B of ∇L
-does not depend on p (see section 2): ∂ⱼL = Φ ∘ B[:,:,j,:], with B[:,:,j,m] = ∇ₓf(xₘ, eⱼ, tₘ) diag(σ), and
-L(p) = L₀ + Φ ∘ (∑ⱼpⱼB[:,:,j,:]). G[:,j] = g(eⱼ) and B (D × D × J × Mp1) are computed once, by _linearWeakForm.
-The rhs f! and its state jacobian ∇ₓf! are kept for reference.
+Weak form of an ode that is affine in its parameters, f(x, p, t) = f₀(x, t) + F(x, t)p (linear when f₀ = 0): r(p) = Gp - b,
+and ∇ₓf is affine in p too, so the factor B of ∇L does not depend on p (see section 2): ∂ⱼL = Φ ∘ B[:,:,j,:], and
+L(p) = L₀ + Φ ∘ (∑ⱼpⱼB[:,:,j,:]). With g₀ = g(0) and A₀ = ∇ₓf(x, 0) diag(σ) (zero for a linear f), the stored pieces are
+    G[:,j] = g(eⱼ) - g₀,   B[:,:,j,m] = ∇ₓf(xₘ, eⱼ, tₘ) diag(σ) - A₀[:,:,m],   b = -vec(Φ̇X) - g₀,   L₀ = Φ̇ ∘ diag(σ) + Φ ∘ A₀,
+so the part of f without a parameter lives in b and L₀ (the problem's own prob.b stays -vec(Φ̇X)). They are computed
+once, by _linearWeakForm, which checks that f is affine. The rhs f! and its state jacobian ∇ₓf! are kept for reference.
 """
 struct LinearWeakForm <: WeakForm
     dims::WENDyDims
@@ -107,17 +110,39 @@ function weakForm(f!::Function, tt::AbstractVector{<:Real}, X::AbstractMatrix{<:
 end
 
 """
-The LinearWeakForm of the (transformed) rhs f! and its state jacobian ∇ₓf!: g and ∇ₓf σ at the unit vectors, from the
-same kernels a nonlinear weak form uses.
+The LinearWeakForm of the (transformed) rhs f! and its state jacobian ∇ₓf!: g and ∇ₓf σ at p = 0 and at the unit vectors,
+from the same kernels a nonlinear weak form uses (see LinearWeakForm for how the part at p = 0 is stored). Throws an
+ArgumentError when f is not affine in p: g and ∇ₓf σ at a test point p̃ must match the affine model built from them.
 """
 function _linearWeakForm(dims::WENDyDims, tt::AbstractVector{<:Real}, X::AbstractMatrix{<:Real}, Φ::AbstractMatrix{<:Real},
     Φ̇::AbstractMatrix{<:Real}, σ::AbstractVector{<:Real}, b::AbstractVector{<:Real}, f!::Function, ∇ₓf!::Function)
     (; J) = dims
     wf = (; dims, tt, X, Φ, σ, f!, ∇ₓf!)
     eⱼ(j) = [i == j ? 1.0 : 0.0 for i in 1:J]
-    G = stack(_g(wf, eⱼ(j)) for j in 1:J)
-    B = stack((_∇ₓFσ(wf, eⱼ(j)) for j in 1:J); dims=3) # D × D × J × Mp1
-    LinearWeakForm(dims, Φ, b, G, _L₀(Φ̇, σ, dims), B, f!, ∇ₓf!)
+    g₀, A₀ = _g(wf, zeros(J)), _∇ₓFσ(wf, zeros(J))
+    G = stack(_g(wf, eⱼ(j)) - g₀ for j in 1:J)
+    B = stack((_∇ₓFσ(wf, eⱼ(j)) .- A₀ for j in 1:J); dims=3) # D × D × J × Mp1
+    _checkAffine(wf, g₀, A₀, G, B)
+    L₀ = _L₀(Φ̇, σ, dims)
+    any(!iszero, A₀) && (L₀ .+= _expand(Φ, A₀, dims))
+    LinearWeakForm(dims, Φ, b - g₀, G, L₀, B, f!, ∇ₓf!)
+end
+# f is affine in p when g(p̃) = g₀ + Gp̃ and ∇ₓf(x, p̃)σ = A₀ + ∑ⱼp̃ⱼB[:,:,j,:] at a point p̃ with distinct, nonzero
+# entries (relative to the size of the terms; a non-affine f matches at an isolated p̃ only by coincidence)
+function _checkAffine(wf, g₀, A₀, G, B; rtol::Real=1e-8)
+    J = size(G, 2)
+    p̃ = [1 + sin(j)/2 for j in 1:J]
+    gp, Ap = _g(wf, p̃), _∇ₓFσ(wf, p̃)
+    @tullio Aaff[d2,d1,m] := B[d2,d1,j,m] * p̃[j]
+    Aaff .+= A₀
+    scale_g = norm(g₀) + norm(G*p̃)
+    scale_A = norm(A₀) + norm(Aaff)
+    ok = all(isfinite, gp) && all(isfinite, g₀) && all(isfinite, Ap) && all(isfinite, A₀) &&
+        norm(gp - g₀ - G*p̃) <= rtol*max(scale_g, eps()) && norm(Ap - Aaff) <= rtol*max(scale_A, eps())
+    ok || throw(ArgumentError("linearInParameters=true needs a right-hand side affine in p, " *
+        "f(u, p, t) = f₀(u, t) + F(u, t)p (in the coordinates WENDy fits: log u for LogNormal noise); this one is not. " *
+        "Use linearInParameters=false."))
+    nothing
 end
 
 ## 2. r(p), ∇r(p), L(p), the factor B(p) of ∇L(p) and the second order terms

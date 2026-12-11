@@ -44,6 +44,17 @@ function lotkaVolterra!(du, u, p, t)
     du[2] = p[3]*u[1]*u[2] - p[4]*u[2]
     nothing
 end
+# affine in p, f(u, p) = f₀(u) + F(u)p with f₀ ≠ 0: du[1] has no parameter (Froude's pendulum), and a logistic with
+# constant immigration (f₀ = 0.1, which is 0.1e⁻ˣ in log coordinates for LogNormal noise)
+function froude!(du, u, p, t)
+    du[1] = u[2]
+    du[2] = p[1]*u[2] - p[2]*u[2]^3 - p[3]*sin(u[1])
+    nothing
+end
+function logisticImmigration!(du, u, p, t)
+    du[1] = 0.1 + p[1]*u[1] - p[2]*u[1]^2
+    nothing
+end
 function goodwin!(du, u, p, t)
     du[1] = p[1]/(2.15 + p[3]*u[3]^p[4]) - p[2]*u[1]
     du[2] = p[5]*u[1] - p[6]*u[2]
@@ -59,6 +70,10 @@ const CASES = [
     # linear in p but built as a nonlinear weak form: every second derivative is structurally zero
     (name="Lotka-Volterra (as nonlinear)", f! =lotkaVolterra!, u₀=[1.0,1.0], tRng=(0.0,10.0), dt=0.02, pstar=[1.5,1.0,1.0,3.0],
         lip=false, dist=Normal, nr=0.05, params=WENDyParameters(Kmax=25)),
+    (name="Froude (affine)", f! =froude!, u₀=[0.1,0.0], tRng=(0.0,40.0), dt=0.04, pstar=[1.0,0.6,1.0],
+        lip=true, dist=Normal, nr=0.05, params=WENDyParameters(Kmax=25)),
+    (name="Logistic with immigration (affine, LogNormal)", f! =logisticImmigration!, u₀=[0.1], tRng=(0.0,10.0), dt=0.01,
+        pstar=[1.0,1.0], lip=true, dist=LogNormal, nr=0.05, params=WENDyParameters(Kmax=25)),
     (name="Goodwin (nonlinear, LogNormal)", f! =goodwin!, u₀=[0.3617,0.9137,1.3934], tRng=(0.0,80.0), dt=0.5,
         pstar=[3.4884,0.0969,1,10,0.0969,0.0581,0.0969,0.0775], lip=false, dist=LogNormal, nr=0.05,
         params=WENDyParameters(Kmax=25, radiusMinTime=0.5, radiusMaxTime=16.0)),
@@ -244,7 +259,8 @@ const CASES = [
             quiet(() -> WENDyProblem(tt, X, Φ, Φ̇, σ, b, wform, c.params; noiseDist=c.dist))
         end
         # Lotka-Volterra (linear weak form) with some σ, Goodwin (nonlinear, LogNormal) with its true σ: the std of the log noise
-        for (c, σ) in ((CASES[2], [0.07, 0.04]), (CASES[4], fill(CASES[4].nr, 3)))
+        goodwin = only(filter(c -> startswith(c.name, "Goodwin"), CASES))
+        for (c, σ) in ((CASES[2], [0.07, 0.04]), (goodwin, fill(goodwin.nr, 3)))
             tt, U = simulate(c.f!, c.u₀, c.tRng, c.dt, c.pstar, c.dist, c.nr)
             J, D = length(c.pstar), length(σ)
             build(; kw...) = quiet(() -> WENDyProblem(tt, U, c.f!, J; linearInParameters=c.lip, noiseDist=c.dist, params=c.params, kw...))
@@ -285,6 +301,58 @@ const CASES = [
                 @test_throws ArgumentError build(σ=fill(NaN, D))
             end
         end
+    end
+    @testset "Affine weak form" begin
+        quiet(f) = with_logger(f, NullLogger())
+        for c in filter(c -> occursin("affine", c.name), CASES)
+            @testset "$(c.name)" begin
+                tt, U = simulate(c.f!, c.u₀, c.tRng, c.dt, c.pstar, c.dist, c.nr)
+                J = length(c.pstar)
+                prob = quiet(() -> WENDyProblem(tt, U, c.f!, J; linearInParameters=true, noiseDist=c.dist, params=c.params))
+                wfL = prob.ws.wform
+                # the nonlinear weak form of the same data and test functions: the reference for every piece
+                wfN = quiet(() -> WENDy.weakForm(c.f!, prob.tt, prob.X, prob.Φ, prob.Φ̇, prob.σ, prob.b, J;
+                    linearInParameters=false, noiseDist=c.dist))
+                wsN = WENDy.WENDyWorkspace(wfN, c.params)
+                @test wfL isa WENDy.LinearWeakForm && wfN isa WENDy.NonlinearWeakForm
+                # f₀ ≠ 0 is in b and L₀; the problem keeps the raw b = -vec(Φ̇X)
+                @test prob.b == vec(-prob.Φ̇ * prob.X)
+                @test norm(wfL.b - prob.b) > 1e-3 * norm(prob.b)
+                @test wfL.L₀ != wfN.L₀
+                for p in (c.pstar, c.pstar .* (1 .+ 0.2 .* randn(MersenneTwister(4), J)), zeros(J))
+                    @test WENDy._r(wfL, p) ≈ WENDy._r(wfN, p) rtol=1e-12
+                    @test WENDy._L(wfL, p) ≈ WENDy._L(wfN, p) rtol=1e-12
+                    @test weakCovariance(prob, p) ≈ (WENDy.ℓ(wsN, p); wsN.S) rtol=1e-12
+                    @test ℓ(prob, p) ≈ WENDy.ℓ(wsN, p) rtol=1e-10
+                    @test m(prob, p) ≈ WENDy.m(wsN, p) rtol=1e-10
+                    @test ∇m(prob, p) ≈ WENDy.∇m(wsN, p) rtol=1e-8
+                    @test ∇ℓ(prob, p) ≈ WENDy.∇ℓ(wsN, p) rtol=1e-8
+                    @test ∇²m(prob, p) ≈ WENDy.∇²m(wsN, p) rtol=1e-8
+                    @test ∇²ℓ(prob, p) ≈ WENDy.∇²ℓ(wsN, p) rtol=1e-8
+                end
+                # the solvers give the same estimates on both paths
+                probN = WENDyProblem(prob.dims, prob.tt, prob.X, prob.Φ, prob.Φ̇, prob.σ, prob.σKnown, prob.b,
+                    prob.noiseDist, prob.constraints, wsN)
+                p₀ = c.pstar .* (1 .+ 0.1 .* randn(MersenneTwister(5), J))
+                for alg in (WENDy.TrustRegion(), WENDy.TrustRegion(objective=:mahalanobis), WENDy.IRLS())
+                    sL = quiet(() -> solve(prob, p₀, c.params; alg))
+                    sN = quiet(() -> solve(probN, p₀, c.params; alg))
+                    @test sL.p̂ ≈ sN.p̂ rtol=1e-6
+                    @test norm(sL.p̂ - c.pstar) / norm(c.pstar) < 0.1
+                end
+            end
+        end
+        # a linear f (f₀ = 0) is stored exactly as before: b and L₀ untouched
+        c = CASES[2]
+        tt, U = simulate(c.f!, c.u₀, c.tRng, c.dt, c.pstar, c.dist, c.nr)
+        prob = quiet(() -> WENDyProblem(tt, U, c.f!, 4; linearInParameters=true, params=c.params))
+        @test prob.ws.wform.b == prob.b
+        @test prob.ws.wform.L₀ == WENDy._L₀(prob.Φ̇, prob.σ, prob.dims)
+        # a right-hand side that is not affine in p is refused
+        c = only(filter(c -> startswith(c.name, "Goodwin"), CASES))
+        tt, U = simulate(c.f!, c.u₀, c.tRng, c.dt, c.pstar, c.dist, c.nr)
+        @test_throws ArgumentError quiet(() -> WENDyProblem(tt, U, c.f!, length(c.pstar);
+            linearInParameters=true, noiseDist=c.dist, params=c.params))
     end
     @testset "Fixed test functions" begin
         c = CASES[1]
