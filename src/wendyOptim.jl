@@ -236,6 +236,166 @@ function (alg::ARCqK)(prob::WENDyProblem, p₀::AbstractVector{<:Real}, params::
     )
     _solution(alg, p₀, out.solution, out.iter, iterates, stepHit[] ? :success : _retcode(out.status), start)
 end
+## HEIV: the Mahalanobis estimator of a linear (or affine) weak form as an eigenvector fixed point
+## With q = [1; p], r = Ūq (Ū = [-b G]) and S(q) = (1-δ)∑ₐᵦqₐqᵦL̃ₐL̃ᵦᵀ + δq₁²I (L̃₀ = L₀, L̃ⱼ = ∂ⱼL; equal to S(p) on
+## q₁ = 1), m = ½qᵀŪᵀS⁻¹Ūq is homogeneous of degree 0 in q and its gradient is (A - E)q with
+##     A = ŪᵀS⁻¹Ū,   E = (1-δ)ZᵀZ + δ‖w‖²e₁e₁ᵀ,   Z = [L̃₀ᵀw ⋯ L̃_Jᵀw],   w = S⁻¹r,
+## and qᵀEq = qᵀAq. A stationary point of m is a generalized eigenvector of Av = λEv with λ = 1 (Leedan and Meer's
+## HEIV; Chojnacki et al.'s FNS takes eigenvectors of A - E instead). The iteration solves the pencil at the current
+## point, rescales the chosen eigenvector to q₁ = 1 and repeats. It is not a descent method: at a minimizer the pencil
+## can have eigenvalues below 1 (directions where the data barely inform p) and the plain iteration then walks away.
+## Hence the safeguard: two candidates, the eigenvectors of the smallest λ and of the λ closest to 1; the one with
+## lower m is taken if it does not increase m (beyond round-off) and lies in the box, otherwise the step towards each
+## candidate in turn (cut at the box) is halved up to three times; when nothing decreases m the rest of the solve is handed to
+## TrustRegion(objective=:mahalanobis).
+## One factorization of S per point, shared by m, w and A. Z costs one pass through Φ and B (_∇Lᵀy).
+"""
+    HEIV(; fallback=:trustregion)
+
+Minimizes the Mahalanobis distance m(p) = ½rᵀS⁻¹r (the same estimator as `TrustRegion(objective=:mahalanobis)`) by the
+safeguarded heteroscedastic errors-in-variables fixed point iteration: at each point solve the J+1 dimensional
+generalized eigenproblem whose eigenvector with eigenvalue 1 is a stationary point of m, and step to an eigenvector
+that lowers m. Only for problems with `linearInParameters=true` (an ArgumentError otherwise). Each iteration costs
+about one factorization of S, like a step of the trust region solver, and it usually needs far fewer of them.
+
+When neither candidate lowers m, the rest of the solve goes to `TrustRegion(objective=:mahalanobis)` with the
+iterations and time left (`fallback=:trustregion`), or the solve stops with `:failed` (`fallback=:none`); the
+solution's `alg` says whether it was handed off. Box constraints: a candidate outside the box is not taken; the step
+towards it stops at the boundary (and is halved from there), and the fallback respects the box, so a minimizer on the
+boundary is found by the fallback. Stops with `:success` when a full (not halved) step is small (optimReltol,
+optimAbstol), or when it no longer changes m beyond its round-off; then one Newton step on ∇m and ∇²m (taken if it
+does not increase m) makes p̂ as accurate as the trust region solver's.
+"""
+struct HEIV<:AbstractWENDySolver
+    fallback::Symbol
+    function HEIV(; fallback::Symbol=:trustregion)
+        fallback in (:trustregion, :none) || throw(ArgumentError("fallback must be :trustregion or :none, got :$fallback"))
+        new(fallback)
+    end
+end
+# a strategy of our own (sharing the blocks), so building S at trial points leaves the problem's workspace alone
+_freshCovariance(c::BlockCovariance) = BlockCovariance(c.P)
+_freshCovariance(::CovarianceStrategy) = FactorCovariance()
+# m, the factorization of S and w = S⁻¹r at p, or nothing where S is not positive definite (or p is not finite)
+function _heivState(wf::LinearWeakForm, cov::CovarianceStrategy, δ::Real, p::AbstractVector{<:Real})
+    all(isfinite, p) || return nothing
+    Sfact = cholesky!(Symmetric(_covariance!(cov, wf, p, δ)); check=false)
+    issuccess(Sfact) || return nothing
+    r = _r(wf, p)
+    w = Sfact \ r
+    (; p, Sfact, w, m=dot(r, w)/2)
+end
+_heivM(s) = isnothing(s) ? Inf : s.m
+# A = ŪᵀS⁻¹Ū and E at the state s (see above): ∇m(p) = ((A - E)q)[2:end] with q = [1; p]
+function _heivPencil(wf::LinearWeakForm, s, Ū::AbstractMatrix, δ::Real)
+    Zₐ = s.Sfact.U' \ Ū
+    Zₑ = [wf.L₀' * s.w  _∇Lᵀy(wf.Φ, wf.B, s.w, wf.dims)]
+    E = (1-δ) .* (Zₑ' * Zₑ)
+    E[1,1] += δ * dot(s.w, s.w)
+    Symmetric(Zₐ' * Zₐ), Symmetric(E)
+end
+# the candidates of the pencil Av = λEv at the state s: the eigenvectors of the smallest λ and of the λ closest to 1,
+# rescaled to q₁ = 1. eigen(E, A) (A positive definite) gives μ = 1/λ.
+function _heivCandidates(wf::LinearWeakForm, s, Ū::AbstractMatrix, δ::Real)
+    A, E = _heivPencil(wf, s, Ū, δ)
+    μ, V = try
+        eigen(E, A)
+    catch e
+        e isa Union{PosDefException,LAPACKException} || rethrow()
+        return Vector{Float64}[]
+    end
+    [V[2:end, i] ./ V[1, i] for i in unique([argmax(μ), argmin(abs.(1 ./ μ .- 1))])]
+end
+# the largest α ≤ 1 with p + αd in the box (p is in it)
+function _boxStep(p::AbstractVector, d::AbstractVector, constraints)
+    isnothing(constraints) && return 1.0
+    α = 1.0
+    for (pⱼ, dⱼ, (lo, hi)) in zip(p, d, constraints)
+        dⱼ > 0 && (α = min(α, (hi - pⱼ) / dⱼ))
+        dⱼ < 0 && (α = min(α, (lo - pⱼ) / dⱼ))
+    end
+    max(α, 0.0)
+end
+# the Newton step from p when ∇²m is positive definite, the step stays in the box and m(p⁺) ≤ mmax; otherwise nothing
+function _heivPolish(prob::WENDyProblem, p::AbstractVector, mmax::Real, constraints)
+    H = cholesky(Symmetric(∇²m(prob, p)); check=false)
+    issuccess(H) || return nothing
+    p⁺ = p - H \ ∇m(prob, p)
+    all(isfinite, p⁺) && _boxStep(p, p⁺ - p, constraints) >= 1 && m(prob, p⁺) <= mmax ? p⁺ : nothing
+end
+_withBudget(params::WENDyParameters, maxiters::Int, timelimit::Real) = WENDyParameters(;
+    (k => getfield(params, k) for k in fieldnames(WENDyParameters))..., optimMaxiters=maxiters, optimTimelimit=timelimit)
+function (alg::HEIV)(prob::WENDyProblem, p₀::AbstractVector{<:Real}, params::WENDyParameters; kwargs...)
+    start = time()
+    wf = prob.ws.wform
+    wf isa LinearWeakForm || throw(ArgumentError("HEIV needs a problem built with linearInParameters=true (a right-hand side " *
+        "linear or affine in p); for this one use TrustRegion(objective=:mahalanobis)"))
+    δ, cons = prob.ws.diagReg, prob.constraints
+    cov = _freshCovariance(prob.ws.cov)
+    Ū = [-wf.b wf.G]
+    p = collect(Float64, p₀)
+    isnothing(cons) || (p = clamp.(p, first.(cons), last.(cons)))
+    s = _heivState(wf, cov, δ, p)
+    iterates = reshape(copy(p), :, 1)
+    tie(mk) = 1e-12 * abs(mk) # m's round-off
+    k = 0
+    while k < params.optimMaxiters
+        mk = _heivM(s)
+        cands = isnothing(s) ? Vector{Float64}[] : _heivCandidates(wf, s, Ū, δ)
+        states = [_heivState(wf, cov, δ, c) for c in cands]
+        ms = _heivM.(states)
+        # a candidate outside the box is never a full step: the step towards it stops at the boundary
+        αmax = [_boxStep(p, c - p, cons) for c in cands]
+        inbox = [_heivM(st) for (st, α) in zip(states, αmax) if α >= 1]
+        next, full = nothing, false
+        if !isempty(inbox) && minimum(inbox) <= mk + tie(mk)
+            # a full step; at the fixed point the candidate is p itself, or ties m to round-off
+            i = argmin([α >= 1 ? mᵢ : Inf for (mᵢ, α) in zip(ms, αmax)])
+            next, full = states[i], true
+        else
+            # towards each candidate in turn (lowest m first; on the boundary the best one may point out of the box)
+            for i in sortperm(ms)
+                isfinite(ms[i]) && αmax[i] > 0 || continue
+                d = cands[i] - p
+                for α in (αmax[i] < 1 ? (1.0, 0.5, 0.25, 0.125) : (0.5, 0.25, 0.125)) .* αmax[i]
+                    pₜ = p + α*d
+                    isnothing(cons) || (pₜ = clamp.(pₜ, first.(cons), last.(cons))) # round-off at the boundary
+                    sₜ = _heivState(wf, cov, δ, pₜ)
+                    _heivM(sₜ) < mk && (next = sₜ; break)
+                end
+                isnothing(next) || break
+            end
+        end
+        if isnothing(next)
+            alg.fallback == :none && return _solution(alg, p₀, p, k, iterates, :failed, start)
+            left = params.optimTimelimit - (time() - start)
+            left <= 0 && return _solution(alg, p₀, p, k, iterates, :timelimit, start)
+            tr = TrustRegion(objective=:mahalanobis)(prob, p, _withBudget(params, params.optimMaxiters - k, left); kwargs...)
+            return WENDySolution(tr.p̂, nothing, k + tr.iterations, hcat(iterates, tr.iterates[:, 2:end]), tr.retcode,
+                time() - start, "HEIV+" * tr.alg)
+        end
+        k += 1
+        Δ, Δm = norm(next.p - p), abs(next.m - mk)
+        p, s = next.p, next
+        iterates = hcat(iterates, p)
+        if full && (Δ < params.optimReltol * norm(p) || Δ < params.optimAbstol)
+            return _solution(alg, p₀, p, k, iterates, :success, start)
+        end
+        if full && Δm <= tie(mk)
+            # m is flat to round-off here, but the eigenvector is only as accurate as m (about √eps relative to p★
+            # in the badly informed directions): one Newton step on the exact ∇m and ∇²m finishes the job
+            pₙ = _heivPolish(prob, p, s.m + tie(s.m), cons)
+            if !isnothing(pₙ)
+                k += 1
+                p = pₙ
+                iterates = hcat(iterates, p)
+            end
+            return _solution(alg, p₀, p, k, iterates, :success, start)
+        end
+        time() - start >= params.optimTimelimit && return _solution(alg, p₀, p, k, iterates, :timelimit, start)
+    end
+    _solution(alg, p₀, p, k, iterates, :maxiters, start)
+end
 ## Levenberg-Marquardt for min ½‖r(p)‖² given r!(r, p), ∇r!(∇r, p) and the length of r.
 ## Gives (; p̂, iterations, iterates, retcode), the iterates being every point the residual was evaluated at.
 function nonlinearLeastSquares(r!::Function, ∇r!::Function, n::Int, p₀::AbstractVector{<:Real}, params::WENDyParameters;
@@ -307,6 +467,7 @@ Solve the inverse problem for the unknown parameters
     - TrustRegion() : (default) optimize over the weak form negative log-likelihood with a trust region solver. This approximates the maximum likelhood estimator. Note: this is the only solver that will respect the constraints
     - TrustRegion(objective=:mahalanobis) : minimize the Mahalanobis distance m(p) = ½rᵀS⁻¹r instead (see m), with the same trust region solver and constraints
     - ARCqK() : optimize over the weak form negative log-likelihood with adaptive regularized cubics algorithm (ARCqK(objective=:mahalanobis) for m)
+    - HEIV() : minimize the Mahalanobis distance m (as TrustRegion(objective=:mahalanobis)) by a safeguarded eigenvector fixed point iteration, for problems that are linear (or affine) in parameters; often several times faster
     - HybridTrustRegionOELS(oe) : hybrid solver that first optimizes with the trust region solver then passes the result as an intialization to the output error least squares problem oe (an OutputErrorProblem)
 Returns a WENDySolution (the estimate p̂, iterations, iterates, retcode, time and the solver). For uncertainty
 in the estimate see Ĉ, C_cons and C_∇²ℓ. For output error least squares on its own see OutputErrorProblem.

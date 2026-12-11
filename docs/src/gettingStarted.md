@@ -52,7 +52,7 @@ WENDy.jl allows for the user to make use of several different solvers. This is d
 - For the maximum likelihood estimator one should select either:
     - `TrustRegion()` : (Default) Allows for both constrained and unconstrained problems
     - `ARCqK()` : Only for the unconstrained, but may lead to a different solution
-- For the Mahalanobis estimator, which minimizes $$m(p) = \tfrac12 r(p)^\top S(p)^{-1} r(p)$$ instead of the likelihood: `TrustRegion(objective=:mahalanobis)` (or `ARCqK(objective=:mahalanobis)`). See [Minimizing the Mahalanobis Distance](@ref).
+- For the Mahalanobis estimator, which minimizes $$m(p) = \tfrac12 r(p)^\top S(p)^{-1} r(p)$$ instead of the likelihood: `TrustRegion(objective=:mahalanobis)` (or `ARCqK(objective=:mahalanobis)`, or `HEIV()` when `linearInParameters=true`). See [Minimizing the Mahalanobis Distance](@ref).
 - `IRLS()` : This is (in general) a more computationally efficient solver that still incorporates covariance information from the weak-form residual, but frames a generalized least squares problem instead of a maximum likelihood estimator. 
 - `WLS()` : This simple minimizes the norm of the weak-form residual by posing either linear or nonlinear least squares problem. This is the most appropriate if there is no noise in the system. 
 - `HybridTrustRegionOELS(oe)` : Runs `TrustRegion()` and then uses the result to initialize the output error least squares problem `oe` (see below).
@@ -75,6 +75,17 @@ How it relates to the other weak form estimators:
 - **Maximum likelihood (`TrustRegion()`)** adds $$\tfrac12\log\det S(p)$$. Its gradient is an extra source of bias when the noise is not small, and $$m$$ does not have it. On the other hand, nothing in $$m$$ penalizes a large covariance, so $$m$$ can also decrease by moving to parameters that make $$S(p)$$ large; check that the estimate is sensible (for example with a forward solve, as in the [Examples](examples.md)).
 - **IRLS (`IRLS()`)** holds $$S$$ fixed at the previous iterate and solves a generalized least squares problem. Its fixed point solves $$\nabla r^\top S^{-1} r = 0$$, while the Mahalanobis estimator solves $$\nabla m = 0$$, which has the extra term $$-\tfrac12 y^\top \partial_j S\, y$$ with $$y = S^{-1}r$$ from the dependence of $$S$$ on $$p$$.
 - **Cost.** The hessian of $$m$$, `∇²m`, leaves out the curvature of the log-determinant, which is the most expensive part of `∇²ℓ` when there are many parameters. An iteration therefore costs about as much as a maximum likelihood iteration with `approxHessian=true` (see [`WENDyParameters`](@ref)); `approxHessian` itself has no effect here, since `∇²m` is the exact hessian of $$m$$.
+
+### The HEIV solver (linear in parameters)
+When the problem is linear (or affine) in its parameters, `HEIV()` computes the same estimate by an eigenvector fixed point iteration instead of a trust region:
+```julia
+using WENDy: HEIV
+sol_h = solve(wendyProb_linear, p₀; alg=HEIV())
+sol_h.alg # "HEIV", or "HEIV+TrustRegion(objective=:mahalanobis)" when it handed off (below)
+```
+With $$q = [1; p]$$ the weak residual is $$r = \bar U q$$, and the gradient of $$m$$ is $$(A - E)q$$ with $$A = \bar U^\top S^{-1}\bar U$$ and a matrix $$E$$ that comes from the dependence of $$S$$ on $$p$$ (both $$(J+1)\times(J+1)$$). So a stationary point of $$m$$ is an eigenvector of the pencil $$Av = \lambda E v$$ with $$\lambda = 1$$ (the heteroscedastic errors-in-variables, or HEIV, scheme of Leedan and Meer). Each iteration solves this small eigenproblem at the current point and moves to an eigenvector, rescaled so its first entry is 1. One iteration costs about as much as a trust region step (one factorization of $$S$$), and far fewer are usually needed: on the examples we tried it was up to several times faster than `TrustRegion(objective=:mahalanobis)`, and it sometimes reached a lower $$m$$ where the trust region solver stopped at a local minimum.
+
+The plain iteration is not a descent method, so it is safeguarded: of two candidate eigenvectors (smallest $$\lambda$$, and $$\lambda$$ closest to 1) it takes the one that lowers $$m$$, halving the step if neither does. If that still fails, or a step would leave the box `constraints`, the rest of the solve is handed to `TrustRegion(objective=:mahalanobis)` (`HEIV(fallback=:none)` stops instead). `HEIV()` throws an `ArgumentError` for problems that are not linear in parameters.
 
 On a new problem it is worth computing both estimates from the same initial guess and comparing them (see the Goodwin example in [Examples](examples.md)).
 
