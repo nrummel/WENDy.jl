@@ -40,32 +40,30 @@
             @test hF.alg == "HEIV"
         end
     end
-    # box constraints (Lotka-Volterra)
+    # box constraints are ignored (Lotka-Volterra)
     c = CASES[2]
     tt, U = simulate(c.f!, c.u₀, c.tRng, c.dt, c.pstar, c.dist, c.nr)
-    build(cons) = quiet(() -> WENDyProblem(tt, U, c.f!, 4; linearInParameters=true, params=c.params, constraints=cons))
+    prob = quiet(() -> WENDyProblem(tt, U, c.f!, 4; linearInParameters=true, params=c.params))
+    # the same weak form and workspace with a box (separate builds may differ in Φ: svds starts at random)
+    build(cons) = WENDyProblem(prob.dims, prob.tt, prob.X, prob.Φ, prob.Φ̇, prob.σ, prob.σKnown, prob.b, prob.noiseDist,
+        cons, prob.ws)
     p₀ = c.pstar .* (1 .+ 0.1 .* randn(MersenneTwister(6), 4))
     free = quiet(() -> solve(build(nothing), p₀, c.params; alg=WENDy.HEIV()))
-    # a box around the minimizer changes nothing
+    # HEIV ignores the box: the same iterates with no box, a loose box and a box that cuts off the minimizer
     loose = quiet(() -> solve(build([(0.0, 5.0) for _ in 1:4]), p₀, c.params; alg=WENDy.HEIV()))
-    @test loose.alg == "HEIV"
-    @test loose.p̂ ≈ free.p̂ rtol=1e-10
-    # a box that cuts it off: HEIV hands off to tron, which finds the constrained minimizer
+    @test loose.alg == "HEIV" && loose.iterates == free.iterates
     hi₁ = 0.95 * free.p̂[1]
     cons = [(0.0, hi₁), (0.0, 5.0), (0.0, 5.0), (0.0, 5.0)]
     probc = build(cons)
     hc = quiet(() -> solve(probc, p₀, c.params; alg=WENDy.HEIV()))
+    @test hc.alg == "HEIV" && hc.retcode == :success
+    @test hc.iterates == free.iterates && hc.iterates[:,1] == p₀ # p₀ is not clamped either
+    @test hc.p̂[1] > hi₁ # the unconstrained minimizer, outside the box
+    # ... which is the unconstrained trust region's estimate, with m below the constrained one's
+    tu = quiet(() -> solve(build(nothing), p₀, c.params; alg=alg_m))
     tc = quiet(() -> solve(probc, p₀, c.params; alg=alg_m))
-    @test hc.alg == "HEIV+TrustRegion(objective=:mahalanobis)" && hc.retcode == tc.retcode
-    @test all(first.(cons) .<= hc.p̂ .<= last.(cons))
-    @test hc.p̂[1] ≈ hi₁ rtol=1e-6
-    @test m(probc, hc.p̂) ≈ m(probc, tc.p̂) rtol=1e-8
-    @test hc.iterates[:,1] == clamp.(p₀, first.(cons), last.(cons)) || hc.iterates[:,1] == p₀
-    # ... or, with fallback=:none, stops at the boundary with :failed, in the box and below m(p₀)
-    hn = quiet(() -> solve(probc, p₀, c.params; alg=WENDy.HEIV(fallback=:none)))
-    p₀c = clamp.(p₀, first.(cons), last.(cons))
-    @test hn.retcode == :failed && hn.alg == "HEIV" && all(first.(cons) .<= hn.p̂ .<= last.(cons))
-    @test m(probc, hn.p̂) < m(probc, p₀c)
+    @test hc.p̂ ≈ tu.p̂ rtol=1e-6
+    @test tc.p̂[1] <= hi₁ && m(probc, hc.p̂) < m(probc, tc.p̂)
     # limits
     s = quiet(() -> solve(build(nothing), p₀, WENDyParameters(Kmax=25, optimMaxiters=1); alg=WENDy.HEIV(fallback=:none)))
     @test s.retcode == :maxiters && s.iterations == 1
